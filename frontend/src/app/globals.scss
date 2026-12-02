@@ -226,20 +226,44 @@ main {
   }
 }
 
+// The handle is a wider hit area than it looks; its ::after is a short
+// grip line that is always visible so users can tell the edge is
+// draggable, and that grows to full height on hover, focus and drag.
 .column-resize-handle {
   position: absolute;
   top: 0;
   right: 0;
   bottom: 0;
-  width: 0.6rem;
+  width: 0.9rem;
+  z-index: 1;
   cursor: col-resize;
   touch-action: none;
   user-select: none;
-  border-right: 2px solid transparent;
 
-  &:hover,
+  &::after {
+    content: "";
+    position: absolute;
+    top: 25%;
+    bottom: 25%;
+    right: 0.2rem;
+    width: 2px;
+    border-radius: 1px;
+    background-color: var(--bs-border-color);
+    transition:
+      top 0.1s,
+      bottom 0.1s,
+      background-color 0.1s;
+  }
+
+  &:hover::after,
+  &:focus-visible::after,
+  &:active::after {
+    top: 0;
+    bottom: 0;
+    background-color: $primary;
+  }
+
   &:focus-visible {
-    border-right-color: $primary;
     outline: none;
   }
 }
