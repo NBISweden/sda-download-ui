@@ -200,3 +200,50 @@ main {
 .col-w-actions {
   width: 12%;
 }
+
+// Resizable tables (dataset files, #262). Each header cell gets a drag
+// handle on its right edge; column widths are set on <col> elements via the
+// CSSOM so no inline style attributes are needed.
+.table-resizable {
+  th {
+    position: relative;
+  }
+
+  .col-select {
+    width: 4.5rem;
+  }
+
+  &.table-layout-fixed td {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  // Once the user has sized the columns, truncated values (e.g. the file
+  // path) follow the column width instead of the default 18ch cap, leaving
+  // room for the copy-to-clipboard icon.
+  &.table-layout-fixed .clipboard-value-truncate {
+    max-width: calc(100% - 2rem);
+  }
+}
+
+.column-resize-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 0.6rem;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  border-right: 2px solid transparent;
+
+  &:hover,
+  &:focus-visible {
+    border-right-color: $primary;
+    outline: none;
+  }
+}
+
+.column-visibility-menu {
+  min-width: 14rem;
+}
