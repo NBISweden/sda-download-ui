@@ -36,6 +36,22 @@ const DEFAULT_FIXED_COLUMN_WIDTH = 160;
 const KEYBOARD_STEP = 10;
 const KEYBOARD_LARGE_STEP = 50;
 
+/** Width of the whole table in fixed layout: the sum of the visible column
+ *  widths plus any extra (e.g. the selection column). Setting this on the
+ *  table stops the browser from stretching the columns back out to 100% of
+ *  the container, which would otherwise undo most of a resize that makes a
+ *  column narrower. */
+export function fixedTableWidth<K extends PropertyKey>(
+  columns: readonly K[],
+  widths: Partial<Record<NoInfer<K>, number>> | undefined,
+  extra = 0,
+): number {
+  return columns.reduce(
+    (total, column) => total + (widths?.[column] ?? DEFAULT_FIXED_COLUMN_WIDTH),
+    extra,
+  );
+}
+
 type DragState<T> = {
   column: keyof T;
   pointerId: number;
@@ -66,6 +82,7 @@ export function Table<T extends RowData>({
 
   const tableRef = useRef<HTMLTableElement>(null);
   const headerCells = useRef(new Map<keyof T, HTMLTableCellElement>());
+  const selectHeaderCell = useRef<HTMLTableCellElement>(null);
   const colElements = useRef(new Map<keyof T, HTMLTableColElement>());
   const dragState = useRef<DragState<T> | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -90,6 +107,7 @@ export function Table<T extends RowData>({
         ? `${columnWidths?.[column] ?? DEFAULT_FIXED_COLUMN_WIDTH}px`
         : "";
     }
+    setTableWidth(isFixedLayout ? columnWidths : undefined);
     // widthsKey captures the relevant parts of tableColumns/columnWidths.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isResizable, isFixedLayout, widthsKey]);
@@ -130,6 +148,18 @@ export function Table<T extends RowData>({
     return widths;
   };
 
+  const selectColumnWidth = (): number =>
+    selectHeaderCell.current?.getBoundingClientRect().width ?? 0;
+
+  /** Sizes the table to its columns in fixed layout; clears it otherwise. */
+  const setTableWidth = (widths: ColumnWidths<T> | undefined) => {
+    const table = tableRef.current;
+    if (!table) return;
+    table.style.width = widths
+      ? `${fixedTableWidth(tableColumns, widths, selectColumnWidth())}px`
+      : "";
+  };
+
   const applyWidths = (widths: ColumnWidths<T>) => {
     for (const column of tableColumns) {
       const col = colElements.current.get(column);
@@ -137,6 +167,7 @@ export function Table<T extends RowData>({
         col.style.width = `${widths[column]}px`;
       }
     }
+    setTableWidth(widths);
   };
 
   const handlePointerDown = (
@@ -168,8 +199,7 @@ export function Table<T extends RowData>({
         event.clientX -
         drag.startX,
     );
-    const col = colElements.current.get(drag.column);
-    if (col) col.style.width = `${width}px`;
+    applyWidths({ ...drag.widths, [drag.column]: width });
   };
 
   const handlePointerEnd = (event: React.PointerEvent<HTMLSpanElement>) => {
@@ -231,7 +261,11 @@ export function Table<T extends RowData>({
         )}
         <thead>
           <tr>
-            {isSelectable && <th scope="col">Select</th>}
+            {isSelectable && (
+              <th scope="col" ref={selectHeaderCell}>
+                Select
+              </th>
+            )}
             {tableColumns.map((column) => (
               <th
                 key={String(column)}

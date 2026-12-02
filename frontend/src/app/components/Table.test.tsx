@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Table } from "./Table";
+import { Table, fixedTableWidth } from "./Table";
 
 const rows = [
   { fileId: "f1", filePath: "a/b.c4gh", size: 1 },
@@ -81,5 +81,25 @@ describe("Table", () => {
     );
 
     expect(html).not.toContain("table-layout-fixed");
+  });
+});
+
+describe("fixedTableWidth", () => {
+  const columns = ["fileId", "filePath", "size"] as const;
+
+  it("sums the visible column widths plus the extra width", () => {
+    expect(
+      fixedTableWidth(columns, { fileId: 100, filePath: 300, size: 80 }, 72),
+    ).toBe(552);
+  });
+
+  it("uses the default width for columns without a stored width", () => {
+    expect(fixedTableWidth(columns, { filePath: 300 })).toBe(300 + 160 * 2);
+  });
+
+  it("shrinks when a column is made narrower", () => {
+    const wide = fixedTableWidth(columns, { fileId: 100, filePath: 400 });
+    const narrow = fixedTableWidth(columns, { fileId: 100, filePath: 150 });
+    expect(wide - narrow).toBe(250);
   });
 });
