@@ -11,6 +11,33 @@ import { ItemSelector, useItemsPerPage } from "./ItemsPerPage";
 import { DownloadOptionsMenu } from "./DownloadOptionsMenu";
 import { filesize } from "filesize";
 import { getEstimatedFileSize } from "./FileSystemAccessBatchDownloadActions";
+import ColumnSettingsMenu from "./ColumnSettingsMenu";
+import { useTableColumnSettings } from "./useTableColumnSettings";
+import { hasCustomColumnSettings } from "../lib/tableColumns";
+
+// Columns of the files table, in display order. `header` is the visible
+// header text and `label` names the column in the menu and for screen readers.
+const FILE_COLUMNS = [
+  { key: "fileId", header: "File ID", label: "File ID" },
+  { key: "filePath", header: "Path", label: "Path" },
+  { key: "decryptedSize", header: "Decrypted size", label: "Decrypted size" },
+  { key: "checksums", header: "Checksums", label: "Checksums" },
+  { key: "downloadUrl", header: " ", label: "Download" },
+] as const;
+
+type FileColumn = (typeof FILE_COLUMNS)[number]["key"];
+
+const FILE_COLUMN_KEYS: FileColumn[] = FILE_COLUMNS.map((c) => c.key);
+const FILE_COLUMN_HEADERS = Object.fromEntries(
+  FILE_COLUMNS.map((c) => [c.key, c.header]),
+) as Record<FileColumn, string>;
+const FILE_COLUMN_LABELS = Object.fromEntries(
+  FILE_COLUMNS.map((c) => [c.key, c.label]),
+) as Record<FileColumn, string>;
+
+// One setting per browser rather than per dataset, so e.g. hiding the file ID
+// carries over to the other datasets of a project.
+const FILE_COLUMN_SETTINGS_KEY = "sdad:dataset-files:column-settings";
 
 type DatasetFilesProps = {
   files: DatasetFile[];
@@ -32,6 +59,12 @@ export default function DatasetFiles({
   const [selectedFileIds, setSelectedFileIds] = useState<Set<string>>(
     new Set(),
   );
+  const {
+    settings: columnSettings,
+    toggleColumn,
+    setColumnWidths,
+    resetColumns,
+  } = useTableColumnSettings(FILE_COLUMN_SETTINGS_KEY, FILE_COLUMN_KEYS);
 
   const reason =
     "Upload your Crypt4GH public key on the profile page to enable file downloads.";
@@ -230,27 +263,28 @@ export default function DatasetFiles({
           datasetId={datasetId}
           canDownload={canDownload}
         />
+        <div className="ms-md-auto">
+          <ColumnSettingsMenu
+            columns={FILE_COLUMNS}
+            hiddenColumns={columnSettings.hidden}
+            onToggleColumn={toggleColumn}
+            onReset={resetColumns}
+            canReset={hasCustomColumnSettings(columnSettings)}
+          />
+        </div>
       </div>
       {currentFiles.length > 0 && (
         <Table
           data={currentFiles}
-          columns={[
-            "fileId",
-            "filePath",
-            "decryptedSize",
-            "checksums",
-            "downloadUrl",
-          ]}
+          columns={FILE_COLUMN_KEYS}
           getRowId={(file) => file.fileId}
           selectedIds={selectedFileIds}
           onToggleRow={toggleFileSelection}
-          headers={{
-            fileId: "File ID",
-            filePath: "Path",
-            decryptedSize: "Decrypted size",
-            checksums: "Checksums",
-            downloadUrl: " ",
-          }}
+          headers={FILE_COLUMN_HEADERS}
+          columnLabels={FILE_COLUMN_LABELS}
+          hiddenColumns={columnSettings.hidden as FileColumn[]}
+          columnWidths={columnSettings.widths}
+          onColumnWidthsChange={setColumnWidths}
         />
       )}
       <Pagination

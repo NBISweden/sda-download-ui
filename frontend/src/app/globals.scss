@@ -200,3 +200,65 @@ main {
 .col-w-actions {
   width: 12%;
 }
+
+// Resizable tables (Table with onColumnWidthsChange). Column widths are set
+// from JS through the CSSOM, so no inline style attributes are rendered.
+.table-resizable {
+  th {
+    position: relative;
+  }
+
+  &.table-layout-fixed {
+    .col-w-select-fixed {
+      width: 72px;
+    }
+
+    td,
+    th {
+      overflow-wrap: anywhere;
+    }
+
+    // Let truncated values (e.g. file paths) use the full column width
+    // instead of the default 18ch, leaving room for the clipboard icon.
+    .clipboard-value-truncate {
+      max-width: calc(100% - 1.75rem);
+    }
+  }
+}
+
+.column-resize-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 0.75rem;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+
+  // Visible grip so users can tell the column can be resized.
+  &::after {
+    content: "";
+    position: absolute;
+    top: 25%;
+    bottom: 25%;
+    right: 0.25rem;
+    border-right: 2px solid var(--bs-border-color);
+  }
+
+  &:hover::after,
+  &:focus-visible::after,
+  &.is-resizing::after {
+    top: 0;
+    bottom: 0;
+    border-right-color: var(--bs-primary);
+  }
+
+  &:focus-visible {
+    outline: none;
+  }
+}
+
+.column-settings-menu {
+  min-width: 16rem;
+}
