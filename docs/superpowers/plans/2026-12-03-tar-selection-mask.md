@@ -198,6 +198,8 @@ These fix today's route too, and must land before Task 6 lifts the cap. For each
 
 **Files:**
 - Modify: `frontend/src/app/components/DownloadOptionsMenu.tsx`
+- Modify: `frontend/src/app/components/DatasetFiles.tsx`
+- Create: `frontend/src/app/components/DatasetFiles.test.tsx`
 - Modify: `frontend/src/app/lib/constants.ts` (remove `MAX_TAR_SELECTION` and its comment)
 
 **Interfaces:**
@@ -209,6 +211,7 @@ These fix today's route too, and must land before Task 6 lifts the cap. For each
   - Disable the TAR item when `tarUrl === null` or `tarUrl.length > MAX_SEL_LENGTH`. The second case shows the reason `Selection too scattered for a dataset this large: select fewer, contiguous ranges or a folder.`
   - `startTarDownload` uses `tarUrl` and keeps the synchronous anchor click.
   - Remove `MAX_TAR_SELECTION` from the import and from `constants.ts`.
+- [ ] **Step 1b: "Select all matching" in `frontend/src/app/components/DatasetFiles.tsx`** (team decision 2026-12-03). Next to "Select visible files", add a button `Select all {filteredFiles.length} matching files`. It adds every `filteredFiles` ID to `selectedFileIds`, and is hidden when `filteredFiles.length <= currentFiles.length`. Test: new `DatasetFiles.test.tsx` (pattern: `Header.test.tsx`). With 200 files, 15 per page, and a search matching 40, clicking the button shows `40 files selected`.
 - [ ] **Step 2: Verify.** `grep -rn "MAX_TAR_SELECTION\|fileIds=" frontend/src` returns only `route.test.ts`'s outdated-link test. Then run the gate.
 - [ ] **Step 3: Commit:** `feat(download): request TAR with a selection mask instead of file IDs (#124)`.
 
