@@ -32,6 +32,7 @@ export default function DatasetFiles({
   const [selectedFileIds, setSelectedFileIds] = useState<Set<string>>(
     new Set(),
   );
+  const [pathExpanded, setPathExpanded] = useState(false);
 
   const reason =
     "Upload your Crypt4GH public key on the profile page to enable file downloads.";
@@ -45,7 +46,12 @@ export default function DatasetFiles({
         ariaLabel={`Copy ${file.filePath} to clipboard`}
       >
         <InfoTooltip content={file.filePath} monospace>
-          <span className="clipboard-value-truncate" tabIndex={0}>
+          <span
+            className={
+              pathExpanded ? "clipboard-value-wrap" : "clipboard-value-truncate"
+            }
+            tabIndex={0}
+          >
             {file.filePath}
           </span>
         </InfoTooltip>
@@ -246,7 +252,32 @@ export default function DatasetFiles({
           onToggleRow={toggleFileSelection}
           headers={{
             fileId: "File ID",
-            filePath: "Path",
+            filePath: (
+              <>
+                Path{" "}
+                <button
+                  type="button"
+                  className="btn btn-link btn-sm p-0 align-baseline"
+                  onClick={() => setPathExpanded((expanded) => !expanded)}
+                  aria-expanded={pathExpanded}
+                  aria-label={
+                    pathExpanded
+                      ? "Truncate file paths"
+                      : "Show full file paths"
+                  }
+                  title={
+                    pathExpanded
+                      ? "Truncate file paths"
+                      : "Show full file paths"
+                  }
+                >
+                  <i
+                    className={`bi bi-arrows-${pathExpanded ? "collapse" : "expand"}-vertical`}
+                    aria-hidden="true"
+                  ></i>
+                </button>
+              </>
+            ),
             decryptedSize: "Decrypted size",
             checksums: "Checksums",
             downloadUrl: " ",

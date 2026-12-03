@@ -219,6 +219,17 @@ docker compose -f sda-dev-stack.yml --profile seed-bp-mock-dataset up -d
 
 This will include the dataset `bp-Dataset-d6ummy-m3oc2k`.
 
+### Optional: seed dataset with very long paths
+
+To check how the UI renders long, deeply nested and non-ASCII file paths
+(up to ~2000 characters), include the `seed-long-paths` profile:
+
+```bash
+docker compose -f sda-dev-stack.yml --profile seed-long-paths up -d
+```
+
+This will include the dataset `long-paths-dataset` (10 small files).
+
 ## Cleanup
 
 ``` bash
