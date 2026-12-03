@@ -4,7 +4,7 @@ import UserInfo from "@/app/components/UserInfo";
 import Alert from "@/app/components/Alert";
 import { postCrypt4GHPublicKey } from "@/app/actions/crypt4ghKey";
 import { LsaaiSignInButton } from "@/app/components/LsaaiSignInButton";
-import { LoginRequiredAlert } from "@/app/components/LoginRequiredAlert";
+import { LoginRequiredMessage } from "@/app/components/LoginRequiredMessage";
 
 export type TokenInfoRow = {
   label: string;
@@ -90,7 +90,7 @@ export default async function UserPage() {
         <h2 className="my-3">Your profile</h2>
         <div className="row">
           {noTokenMessage ? (
-            <LoginRequiredAlert />
+            <LoginRequiredMessage />
           ) : errorMessage ? (
             <>
               <div className="col-12 col-lg-6">
