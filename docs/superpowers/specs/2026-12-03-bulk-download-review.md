@@ -112,6 +112,22 @@ All three passed the canary.
 
 Not run: a real browser pause and resume, the Next.js server and ingress, production latency, and decryption of the extracted files.
 
+### After #124 (branch `owls/124-4-client`, 2026-12-03)
+
+Same setup and dataset; the route now selects with `sel` + `v` and lays the TAR out from the listing.
+
+| Selection | Response ready, before → after | First byte, after | Calls before the response, after |
+|---|---|---|---|
+| 200 files | 3.8 s → 1.75 s | 1.76 s | 1 metadata + 40 listing pages |
+| 5,000 files | 9.0 s → 0.98 s | 0.98 s | 1 metadata + 40 listing pages |
+| 40,000 files | 47.6 s → 1.46 s | 1.47 s | 1 metadata + 40 listing pages |
+
+- **No per-file calls before the response** at any size; headers are fetched while streaming, 16 ahead. The 200-file run includes the first, cold listing (1.5 s).
+- **Sanity check, all 40,000 files:** listing `size` = `HEAD /content` length for every file, and every `/header` is 124 bytes (0 mismatches).
+- **Resume, 200 files, `Range` + `If-Match`:** at a header start (205,312) **206** (was 200), inside content (205,612) **206**. Both joined files list 200 entries in `tar -tf`. Compared with the uninterrupted TAR, the joined file differs only inside the re-encrypted c4gh headers from entry 100 on (9,975 bytes, 0 outside header regions): expected, since SDA re-encrypts with a fresh key per request.
+- **URL** for the first 200 files: 88 characters (`sel=r0-199`).
+- Still not run: a real browser, the Next.js server and ingress, staging latency, decryption of the extracted files (no crypt4gh CLI here), and a dataset with distinct file bodies.
+
 ## 6. Stepping back: ways for Firefox and Safari users to get more than 200 files
 
 Browser support comes from [MDN browser-compat-data](https://github.com/mdn/browser-compat-data) (`main`, read 2026-12-03).
