@@ -21,7 +21,11 @@ import {
   TAR_TRAILER_LEN,
   type PlannedEntry,
 } from "@/app/lib/tar";
-import { C4GH_HEADER_LEN, MAX_SEL_LENGTH } from "@/app/lib/constants";
+import {
+  C4GH_HEADER_LEN,
+  HEADER_PREFETCH,
+  MAX_SEL_LENGTH,
+} from "@/app/lib/constants";
 import {
   canonicalOrder,
   decodeSelection,
@@ -256,6 +260,25 @@ async function handle(
     let idx = findRegionIndex(regions, pos);
     const endExclusive = end + 1;
 
+    // Prefetch the headers this response will emit, in order, a few ahead.
+    const headerEntries = regions
+      .slice(idx)
+      .flatMap((r) =>
+        r.kind === "header" && r.start < endExclusive ? [r.entryIndex] : [],
+      );
+    const prefetched: Promise<Uint8Array>[] = [];
+    let nextHeader = 0;
+    const refill = () => {
+      while (
+        prefetched.length < HEADER_PREFETCH &&
+        nextHeader < headerEntries.length
+      ) {
+        const p = fetchHeader(resolved[headerEntries[nextHeader++]].file);
+        p.catch(() => {}); // a failure surfaces when its entry is reached
+        prefetched.push(p);
+      }
+    };
+
     // Only emit chunks that do not terminate at a c4gh-header boundary.
     // When we'd yield a c4gh header region, we hold it back and concatenate
     // with the next chunk. The consumer never observes a yield boundary mid-header,
@@ -269,7 +292,9 @@ async function handle(
       const want = Math.min(r.len - within, endExclusive - pos);
 
       if (r.kind === "header") {
-        const bytes = await fetchHeader(resolved[r.entryIndex].file);
+        refill();
+        const bytes = await prefetched.shift()!;
+        refill();
         const view = bytes.subarray(within, within + want);
         const slice = Buffer.from(
           view.buffer,

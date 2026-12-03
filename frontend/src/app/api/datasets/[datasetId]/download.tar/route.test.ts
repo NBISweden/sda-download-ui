@@ -753,6 +753,88 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     expect(headers).toEqual([`${sdaBaseUrl}/files/f2/header`]);
   });
 
+  // --- Header prefetch while streaming ---
+
+  function manyFiles(n: number): MockFile[] {
+    return Array.from({ length: n }, (_, i) => ({
+      fileId: `h${i}`,
+      filePath: `p/${String(i).padStart(2, "0")}.c4gh`,
+      size: 1,
+      decryptedSize: 1,
+      checksums: [],
+      downloadUrl: "",
+    }));
+  }
+
+  // /header for file h<i> answers 124 bytes of value i after a short delay.
+  function fetchManyFiles(onHeader?: (signal: AbortSignal) => void) {
+    let inFlight = 0;
+    const stats = { maxInFlight: 0, headers: 0 };
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const i = Number(/\/files\/h(\d+)\//.exec(url)?.[1]);
+      if (url.endsWith("/content"))
+        return Promise.resolve(new Response(new Uint8Array([i])));
+      stats.headers++;
+      if (onHeader) {
+        onHeader(init!.signal!);
+        return new Promise<Response>((_, reject) =>
+          init!.signal!.addEventListener("abort", () =>
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+          ),
+        );
+      }
+      stats.maxInFlight = Math.max(stats.maxInFlight, ++inFlight);
+      return new Promise<Response>((resolve) =>
+        setTimeout(() => {
+          inFlight--;
+          resolve(new Response(new Uint8Array(124).fill(i)));
+        }, 1),
+      );
+    });
+    return stats;
+  }
+
+  test("keeps at most HEADER_PREFETCH header requests in flight", async () => {
+    sessionState.current = validSession;
+    datasetState.files = manyFiles(40);
+    const stats = fetchManyFiles();
+    const resp = await GET(makeReq().req, { params: makeReq().params });
+    const body = await readAll(resp.body);
+
+    expect(stats.headers).toBe(40);
+    expect(stats.maxInFlight).toBeGreaterThan(1);
+    expect(stats.maxInFlight).toBeLessThanOrEqual(16);
+    // Entry i occupies 1024 bytes; its header follows its 512-byte ustar block.
+    for (let i = 0; i < 40; i++) {
+      const at = i * 1024 + 512;
+      expect(body.subarray(at, at + 124)).toEqual(new Uint8Array(124).fill(i));
+      expect(body[at + 124]).toBe(i);
+    }
+  });
+
+  test("aborts in-flight header fetches on client disconnect", async () => {
+    sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    datasetState.files = manyFiles(40);
+    const signals: AbortSignal[] = [];
+    fetchManyFiles((signal) => signals.push(signal));
+
+    const ac = new AbortController();
+    const req = new NextRequest(tarUrl(), { signal: ac.signal });
+    const resp = await GET(req, { params: makeReq().params });
+    const reader = resp.body!.getReader();
+    await reader.read(); // the first ustar block needs no header
+    await vi.waitFor(() => expect(signals.length).toBeGreaterThan(1));
+    ac.abort();
+    await expect(
+      (async () => {
+        for (;;) if ((await reader.read()).done) return;
+      })(),
+    ).rejects.toThrow();
+    for (const s of signals) expect(s.aborted).toBe(true);
+  });
+
   // new ETag behavior for resume support
   test("returns an ETag bound to the recipient key", async () => {
     sessionState.current = validSession;
