@@ -47,13 +47,25 @@ export function DownloadOptionsMenu({
   const selectedCount = selectedFiles.length;
 
   // The TAR URL carries a mask over the canonical file order, not file IDs (#124).
-  const { ordered, v } = useMemo(() => {
+  // Sorting and fingerprinting a large dataset is costly: only do it when the
+  // TAR item can be used, and keep it while the selection stays non-empty.
+  const tarRelevant =
+    !supportsFileSystemAccess && canDownload && selectedCount > 0;
+  const listing = useMemo(() => {
+    if (!tarRelevant) return null;
     const ordered = canonicalOrder(files);
     return { ordered, v: fingerprint(ordered) };
-  }, [files]);
+  }, [files, tarRelevant]);
   const tarUrl = useMemo(
-    () => buildTarDownloadUrl(datasetId, ordered, selectedFileIds, v),
-    [datasetId, ordered, selectedFileIds, v],
+    () =>
+      listing &&
+      buildTarDownloadUrl(
+        datasetId,
+        listing.ordered,
+        selectedFileIds,
+        listing.v,
+      ),
+    [datasetId, listing, selectedFileIds],
   );
   const tarUrlTooLong = tarUrl !== null && tarUrl.length > MAX_SEL_LENGTH;
 

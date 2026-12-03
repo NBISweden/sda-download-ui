@@ -216,7 +216,7 @@ export default function DatasetFiles({
       </div>
 
       <div className="d-flex flex-column flex-md-row justify-content-start align-items-start align-items-md-center mb-3 gap-3">
-        <div className="d-flex gap-2">
+        <div className="d-flex flex-wrap gap-2">
           <button
             type="button"
             className="btn btn-outline-primary selection-button"
