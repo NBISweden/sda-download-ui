@@ -97,6 +97,13 @@ const F2_CONTENT = new Uint8Array(20).map((_, i) => 50 + i);
 // Two files + 1024-byte trailer = 3072.
 const TRAILER_START = 2048;
 const TOTAL = 3072;
+// Region offsets, derived from the fixtures above.
+const F1_HDR = 512;
+const F1_BODY = F1_HDR + F1_HEADER.length;
+const F1_END = F1_BODY + F1_CONTENT.length;
+const F2_HDR = 1536;
+const F2_BODY = F2_HDR + F2_HEADER.length;
+const F2_LAST = F2_BODY + F2_CONTENT.length - 1;
 
 async function readChunks(stream: ReadableStream<Uint8Array> | null) {
   if (!stream) return [];
@@ -167,8 +174,19 @@ function installDefaultFetch() {
   });
 }
 
+function tarUrl() {
+  return new URL("http://localhost/api/datasets/ds1/download.tar");
+}
+
+function rangeReq(range: string, extra: Record<string, string> = {}) {
+  return {
+    req: new NextRequest(tarUrl(), { headers: { range, ...extra } }),
+    params: Promise.resolve({ datasetId: "ds1" }),
+  };
+}
+
 function makeReq(opts: { fileIds?: string } = {}) {
-  const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+  const url = tarUrl();
   if (opts.fileIds !== undefined) url.searchParams.set("fileIds", opts.fileIds);
   return {
     req: new NextRequest(url),
@@ -231,7 +249,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   });
 
   test("redirects to /userinfo when HEAD has no session", async () => {
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const resp = await HEAD(new NextRequest(url), {
       params: Promise.resolve({ datasetId: "ds1" }),
     });
@@ -350,15 +368,15 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
 
     expect(body.byteLength).toBe(TOTAL);
 
-    // f1: ustar(0..512) | c4ghHeader(512..516) | content(516..526) | pad(526..1024)
-    expect(body.subarray(512, 516)).toEqual(F1_HEADER);
-    expect(body.subarray(516, 526)).toEqual(F1_CONTENT);
-    expect(body[526]).toBe(0);
+    // f1: ustar | c4ghHeader | content | pad to 1024
+    expect(body.subarray(F1_HDR, F1_BODY)).toEqual(F1_HEADER);
+    expect(body.subarray(F1_BODY, F1_END)).toEqual(F1_CONTENT);
+    expect(body[F1_END]).toBe(0);
     expect(body[1023]).toBe(0);
 
-    // f2: ustar(1024..1536) | c4ghHeader(1536..1541) | content(1541..1561) | pad(1561..2048)
-    expect(body.subarray(1536, 1541)).toEqual(F2_HEADER);
-    expect(body.subarray(1541, 1561)).toEqual(F2_CONTENT);
+    // f2: ustar | c4ghHeader | content | pad to 2048
+    expect(body.subarray(F2_HDR, F2_BODY)).toEqual(F2_HEADER);
+    expect(body.subarray(F2_BODY, F2_LAST + 1)).toEqual(F2_CONTENT);
 
     // trailer: 1024 zero bytes
     expect(body.subarray(TRAILER_START)).toEqual(new Uint8Array(1024));
@@ -410,8 +428,8 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     const body = await readAll(resp.body);
 
     // f1 ("a/...") must precede f2 ("b/...") in the emitted archive.
-    expect(body.subarray(512, 516)).toEqual(F1_HEADER);
-    expect(body.subarray(1536, 1541)).toEqual(F2_HEADER);
+    expect(body.subarray(F1_HDR, F1_BODY)).toEqual(F1_HEADER);
+    expect(body.subarray(F2_HDR, F2_BODY)).toEqual(F2_HEADER);
   });
 
   test("repeated invocations produce byte-identical archives", async () => {
@@ -639,7 +657,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
       });
     });
 
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const req = new NextRequest(url, { signal: ac.signal });
     const params = Promise.resolve({ datasetId: "ds1" });
 
@@ -692,7 +710,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("HEAD returns total size and tar headers, no body", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const resp = await HEAD(new NextRequest(url), {
       params: Promise.resolve({ datasetId: "ds1" }),
     });
@@ -707,9 +725,9 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range strictly inside f2 content returns 206 with translated bytes", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const start = 1541 + 5;
-    const end = 1541 + 9;
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const start = F2_BODY + 5;
+    const end = F2_BODY + 9;
+    const url = tarUrl();
     const req = new NextRequest(url, {
       headers: { range: `bytes=${start}-${end}` },
     });
@@ -726,7 +744,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range spanning f1 padding + f2 ustar header stitches static regions", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const req = new NextRequest(url, { headers: { range: "bytes=1021-1027" } });
     const resp = await GET(req, {
       params: Promise.resolve({ datasetId: "ds1" }),
@@ -741,7 +759,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Open-ended range starting in the trailer returns trailer zeros", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const req = new NextRequest(url, { headers: { range: "bytes=2048-" } });
     const resp = await GET(req, {
       params: Promise.resolve({ datasetId: "ds1" }),
@@ -753,7 +771,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range past end → 416 with Content-Range total", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const req = new NextRequest(url, {
       headers: { range: `bytes=${TOTAL + 10}-` },
     });
@@ -767,7 +785,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("If-Range mismatch → ignore Range, return 200 full archive", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const req = new NextRequest(url, {
       headers: { range: "bytes=1024-1123", "if-range": '"stale-tar-etag"' },
     });
@@ -783,8 +801,10 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range whose start lands inside entry 1's c4gh header → 200 full archive", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
-    const req = new NextRequest(url, { headers: { range: "bytes=513-700" } });
+    const url = tarUrl();
+    const req = new NextRequest(url, {
+      headers: { range: `bytes=${F1_HDR + 1}-700` },
+    });
     const resp = await GET(req, {
       params: Promise.resolve({ datasetId: "ds1" }),
     });
@@ -796,13 +816,17 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range starting at the first byte of content (just past a c4gh header) → 206", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
-    const req = new NextRequest(url, { headers: { range: "bytes=1541-1560" } });
+    const url = tarUrl();
+    const req = new NextRequest(url, {
+      headers: { range: `bytes=${F2_BODY}-${F2_LAST}` },
+    });
     const resp = await GET(req, {
       params: Promise.resolve({ datasetId: "ds1" }),
     });
     expect(resp.status).toBe(206);
-    expect(resp.headers.get("content-range")).toBe(`bytes 1541-1560/${TOTAL}`);
+    expect(resp.headers.get("content-range")).toBe(
+      `bytes ${F2_BODY}-${F2_LAST}/${TOTAL}`,
+    );
     expect(await readAll(resp.body)).toEqual(F2_CONTENT);
   });
 
@@ -833,8 +857,8 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     // the first byte of the following region. The body covers two c4gh
     // header regions, each followed by a content region.
     const c4ghHeaders = [
-      { start: 512, end: 516, firstByteAfter: 516 }, // f1: 4 bytes header, then content
-      { start: 1536, end: 1541, firstByteAfter: 1541 }, // f2: 5 bytes header, then content
+      { start: F1_HDR, end: F1_BODY, firstByteAfter: F1_BODY },
+      { start: F2_HDR, end: F2_BODY, firstByteAfter: F2_BODY },
     ];
 
     for (const h of c4ghHeaders) {
@@ -849,14 +873,6 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
 
   // Scenario where backend API misbehaves. But we can only defend against backend API
   // returning more bytes than asked for, not fewer.
-  function rangeReq(range: string, extra: Record<string, string> = {}) {
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
-    return {
-      req: new NextRequest(url, { headers: { range, ...extra } }),
-      params: Promise.resolve({ datasetId: "ds1" }),
-    };
-  }
-
   function fetchWithF2Content(respond: () => Response) {
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
       const url = String(input instanceof Request ? input.url : input);
@@ -875,7 +891,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     fetchWithF2Content(
       () => new Response(new Uint8Array(F2_CONTENT), { status: 200 }),
     );
-    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const { req, params } = rangeReq(`bytes=${F2_BODY + 5}-${F2_BODY + 9}`);
     const resp = await GET(req, { params });
     expect(resp.status).toBe(206);
     await expect(readAll(resp.body)).rejects.toThrow();
@@ -892,7 +908,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
           headers: { "content-range": "bytes 0-4/20" },
         }),
     );
-    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const { req, params } = rangeReq(`bytes=${F2_BODY + 5}-${F2_BODY + 9}`);
     const resp = await GET(req, { params });
     await expect(readAll(resp.body)).rejects.toThrow();
   });
@@ -907,7 +923,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
           headers: { "content-range": "bytes 5-6/20" },
         }),
     );
-    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const { req, params } = rangeReq(`bytes=${F2_BODY + 5}-${F2_BODY + 9}`);
     const resp = await GET(req, { params });
     await expect(readAll(resp.body)).rejects.toThrow();
   });
@@ -922,7 +938,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
           headers: { "content-range": "bytes 5-9/30" },
         }),
     );
-    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const { req, params } = rangeReq(`bytes=${F2_BODY + 5}-${F2_BODY + 9}`);
     const resp = await GET(req, { params });
     await expect(readAll(resp.body)).rejects.toThrow();
   });
@@ -941,7 +957,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
           { status: 200 },
         ),
     );
-    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const { req, params } = rangeReq(`bytes=${F2_BODY + 5}-${F2_BODY + 9}`);
     const resp = await GET(req, { params });
     await expect(readAll(resp.body)).rejects.toThrow();
     expect(cancel).toHaveBeenCalled();
@@ -951,7 +967,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     sessionState.current = validSession;
     installDefaultFetch();
     // Starts at F2's header but stops before its last byte.
-    const { req, params } = rangeReq("bytes=1536-1537");
+    const { req, params } = rangeReq(`bytes=${F2_HDR}-${F2_HDR + 1}`);
     const resp = await GET(req, { params });
     expect(resp.status).toBe(200);
     expect((await readAll(resp.body)).byteLength).toBe(TOTAL);
@@ -960,7 +976,9 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("412 when If-Match is present but empty", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const { req, params } = rangeReq("bytes=1541-1560", { "if-match": "" });
+    const { req, params } = rangeReq(`bytes=${F2_BODY}-${F2_LAST}`, {
+      "if-match": "",
+    });
     const resp = await GET(req, { params });
     expect(resp.status).toBe(412);
   });
@@ -968,7 +986,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("412 when If-Match does not match the ETag", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const { req, params } = rangeReq("bytes=1541-1560", {
+    const { req, params } = rangeReq(`bytes=${F2_BODY}-${F2_LAST}`, {
       "if-match": '"stale"',
     });
     const resp = await GET(req, { params });
@@ -981,7 +999,9 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     installDefaultFetch();
     const first = await GET(makeReq().req, { params: makeReq().params });
     const etag = first.headers.get("etag")!;
-    const { req, params } = rangeReq("bytes=1541-1560", { "if-match": etag });
+    const { req, params } = rangeReq(`bytes=${F2_BODY}-${F2_LAST}`, {
+      "if-match": etag,
+    });
     const resp = await GET(req, { params });
     expect(resp.status).toBe(206);
     expect(await readAll(resp.body)).toEqual(F2_CONTENT);
@@ -990,14 +1010,15 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range starting exactly at a c4gh header start returns 206", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    // F2's c4gh header occupies 1536..1540, its content 1541..1560.
-    const { req, params } = rangeReq("bytes=1536-1560");
+    const { req, params } = rangeReq(`bytes=${F2_HDR}-${F2_LAST}`);
     const resp = await GET(req, { params });
     expect(resp.status).toBe(206);
-    expect(resp.headers.get("content-range")).toBe(`bytes 1536-1560/${TOTAL}`);
+    expect(resp.headers.get("content-range")).toBe(
+      `bytes ${F2_HDR}-${F2_LAST}/${TOTAL}`,
+    );
     const body = await readAll(resp.body);
-    expect(body.subarray(0, 5)).toEqual(F2_HEADER);
-    expect(body.subarray(5)).toEqual(F2_CONTENT);
+    expect(body.subarray(0, F2_HEADER.length)).toEqual(F2_HEADER);
+    expect(body.subarray(F2_HEADER.length)).toEqual(F2_CONTENT);
   });
 
   test("responses carry Cache-Control no-store, no-transform", async () => {
@@ -1058,9 +1079,9 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     });
 
     // Ask for a 5-byte slice strictly inside f2 content.
-    const start = 1541 + 5;
-    const end = 1541 + 9;
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const start = F2_BODY + 5;
+    const end = F2_BODY + 9;
+    const url = tarUrl();
     const req = new NextRequest(url, {
       headers: { range: `bytes=${start}-${end}` },
     });
@@ -1083,33 +1104,37 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range ending inside a c4gh header flushes pending at end-of-loop", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    // bytes=511-515: 1 byte from the tail of f1's ustar block + 4 bytes of
-    // f1's c4gh-header. The header bytes go into `pending` and the loop exits
-    // at pos=516 with no further region to coalesce with. The final
+    // 1 byte from the tail of f1's ustar block + all of f1's c4gh-header.
+    // The header bytes go into `pending` and the loop exits at F1_BODY with
+    // no further region to coalesce with. The final
     // `if (pending) yield pending;` is what delivers them.
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
-    const req = new NextRequest(url, { headers: { range: "bytes=511-515" } });
+    const url = tarUrl();
+    const req = new NextRequest(url, {
+      headers: { range: `bytes=511-${F1_BODY - 1}` },
+    });
     const resp = await GET(req, {
       params: Promise.resolve({ datasetId: "ds1" }),
     });
     expect(resp.status).toBe(206);
-    expect(resp.headers.get("content-length")).toBe("5");
-    expect(resp.headers.get("content-range")).toBe(`bytes 511-515/${TOTAL}`);
+    expect(resp.headers.get("content-length")).toBe(String(F1_BODY - 511));
+    expect(resp.headers.get("content-range")).toBe(
+      `bytes 511-${F1_BODY - 1}/${TOTAL}`,
+    );
 
     const body = await readAll(resp.body);
-    expect(body.byteLength).toBe(5);
+    expect(body.byteLength).toBe(F1_BODY - 511);
     // First byte: ustar tail (zero-padded field).
     expect(body[0]).toBe(0);
-    // Remaining 4 bytes: f1's c4gh-header verbatim.
+    // Remaining bytes: f1's c4gh-header verbatim.
     expect(body.subarray(1)).toEqual(F1_HEADER);
   });
 
   test("HEAD with Range returns 206 + Content-Range, no body", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
-    const start = 1541 + 5;
-    const end = 1541 + 9;
+    const url = tarUrl();
+    const start = F2_BODY + 5;
+    const end = F2_BODY + 9;
     const resp = await HEAD(
       new NextRequest(url, { headers: { range: `bytes=${start}-${end}` } }),
       { params: Promise.resolve({ datasetId: "ds1" }) },
@@ -1128,7 +1153,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("HEAD with unsatisfiable Range returns 416", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const resp = await HEAD(
       new NextRequest(url, { headers: { range: `bytes=${TOTAL + 10}-` } }),
       { params: Promise.resolve({ datasetId: "ds1" }) },
@@ -1147,9 +1172,9 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
 
     // Replay the same ETag value but as a weak validator.
     const weakEtag = `W/${strongEtag}`;
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const req = new NextRequest(url, {
-      headers: { range: "bytes=1541-1560", "if-range": weakEtag },
+      headers: { range: `bytes=${F2_BODY}-${F2_LAST}`, "if-range": weakEtag },
     });
     const resp = await GET(req, {
       params: Promise.resolve({ datasetId: "ds1" }),
