@@ -2,6 +2,7 @@
 
 import { useContext, useState } from "react";
 import { usePathname } from "next/navigation";
+import { signIn } from "next-auth/react";
 import { logout } from "../actions/logout";
 import Link from "next/link";
 import { FSABatchDownloadContext } from "./FileSystemAccessBatchDownloadContext";
@@ -12,6 +13,9 @@ const NAV_LINKS = [
   { href: "/userinfo", label: "Your profile", requiresAuth: true },
   { href: "/help", label: "Help", requiresAuth: false },
 ];
+
+const NAV_BUTTON_CLASS =
+  "nav-link px-3 border-0 bg-transparent w-100 text-center text-md-start";
 
 const isActivePath = (pathname: string, href: string) =>
   pathname === href || pathname.startsWith(`${href}/`);
@@ -94,16 +98,33 @@ export function Header({ isLoggedIn }: { isLoggedIn: boolean }) {
                   </li>
                 );
               })}
-              {isLoggedIn && (
-                <li className="nav-item">
+              <li className="nav-item">
+                {isLoggedIn ? (
                   <LogoutButton onClick={closeNav} />
-                </li>
-              )}
+                ) : (
+                  <LoginButton onClick={closeNav} />
+                )}
+              </li>
             </ul>
           </div>
         </div>
       </nav>
     </header>
+  );
+}
+
+function LoginButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      className={NAV_BUTTON_CLASS}
+      onClick={() => {
+        onClick();
+        signIn("lsaai-oidc", { callbackUrl: "/datasets" });
+      }}
+    >
+      Login
+    </button>
   );
 }
 
@@ -114,7 +135,7 @@ function LogoutButton({ onClick }: { onClick: () => void }) {
     <form action={logout}>
       <button
         type="submit"
-        className="nav-link px-3 border-0 bg-transparent w-100 text-center text-md-start"
+        className={NAV_BUTTON_CLASS}
         onClick={(event) => {
           onClick();
 
