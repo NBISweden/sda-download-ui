@@ -186,7 +186,11 @@ Today such files abort the TAR. Two ways to support them, to be decided later:
 - **Backend:** the listing returns each file's re-encrypted header length. The listing query does not select the header today (`cmd/download/database/database.go:40-51`), so this is an SDA issue.
 - **App:** on a header-length mismatch, fall back to probing each file's header before the response, as the code does today. Only datasets known to contain edit lists would pay for it.
 
-First find out how common edit lists are in BP and production archives.
+How likely they are (SDA source, `main` @ `d31a2497`):
+- Ingest stores the submitter's header unchanged, edit list included (`sda/cmd/ingest/ingest.go:572-591`).
+- sda-cli and the Go `crypt4gh encrypt` never write one. Python `crypt4gh rearrange --range` does. No SDA test uploads one.
+- Which archived files have one cannot be told from the database without decrypting with the archive key.
+- Fixing the length during streaming does not work: `Content-Length` and every offset have already been sent.
 
 ## 10. Left to the builder
 
