@@ -897,6 +897,74 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     await expect(readAll(resp.body)).rejects.toThrow();
   });
 
+  test("aborts when Content-Range does not cover the requested end", async () => {
+    sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fetchWithF2Content(
+      () =>
+        new Response(new Uint8Array(F2_CONTENT.subarray(5, 10)), {
+          status: 206,
+          headers: { "content-range": "bytes 5-6/20" },
+        }),
+    );
+    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const resp = await GET(req, { params });
+    await expect(readAll(resp.body)).rejects.toThrow();
+  });
+
+  test("aborts when the Content-Range total differs from the file size", async () => {
+    sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fetchWithF2Content(
+      () =>
+        new Response(new Uint8Array(F2_CONTENT.subarray(5, 10)), {
+          status: 206,
+          headers: { "content-range": "bytes 5-9/30" },
+        }),
+    );
+    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const resp = await GET(req, { params });
+    await expect(readAll(resp.body)).rejects.toThrow();
+  });
+
+  test("cancels the upstream body when the range is rejected", async () => {
+    sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const cancel = vi.fn();
+    fetchWithF2Content(
+      () =>
+        new Response(
+          new ReadableStream({
+            pull: (c) => c.enqueue(new Uint8Array(F2_CONTENT)),
+            cancel,
+          }),
+          { status: 200 },
+        ),
+    );
+    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const resp = await GET(req, { params });
+    await expect(readAll(resp.body)).rejects.toThrow();
+    expect(cancel).toHaveBeenCalled();
+  });
+
+  test("Range ending inside a c4gh header → 200 full archive", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    // Starts at F2's header but stops before its last byte.
+    const { req, params } = rangeReq("bytes=1536-1537");
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(200);
+    expect((await readAll(resp.body)).byteLength).toBe(TOTAL);
+  });
+
+  test("412 when If-Match is present but empty", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    const { req, params } = rangeReq("bytes=1541-1560", { "if-match": "" });
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(412);
+  });
+
   test("412 when If-Match does not match the ETag", async () => {
     sessionState.current = validSession;
     installDefaultFetch();

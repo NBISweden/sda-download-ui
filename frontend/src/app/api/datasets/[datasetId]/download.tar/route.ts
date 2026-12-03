@@ -34,7 +34,8 @@ const ZEROS_512 = new Uint8Array(TAR_BLOCK_SIZE);
 
 // Bump if the encoded byte layout for the same inputs would change.
 // Invalidates all clients' If-Range validators.
-const TAR_LAYOUT_VERSION = "sda-tar-v1";
+// v1.1: responses are no longer gzip-able, so v1 prefixes may be in another encoding.
+const TAR_LAYOUT_VERSION = "sda-tar-v1.1";
 
 type ResolvedEntry = {
   file: DatasetFile;
@@ -197,7 +198,7 @@ async function handle(
   // Firefox resumes with If-Match, not If-Range: a changed archive must fail, not splice.
   const ifMatch = request.headers.get("if-match");
   if (
-    ifMatch &&
+    ifMatch !== null &&
     ifMatch.trim() !== "*" &&
     !ifMatch.split(",").some((t) => t.trim() === etag)
   ) {
@@ -223,11 +224,10 @@ async function handle(
     );
   }
 
-  // Refuse to resume from a position that falls inside a c4gh header
-  // to avoid corrupting the tar since header bytes are unstable.
-  // Same rule as the per-file download in the proxy.
+  // Refuse a range that splits a c4gh header, since header bytes differ on
+  // every request. Same rule as the per-file download in the proxy.
   const effectiveRange =
-    range && !isInsideC4ghHeader(regions, range.start) ? range : null;
+    range && !cutsC4ghHeader(regions, range.start, range.end) ? range : null;
 
   const isPartial = effectiveRange !== null;
   const start = effectiveRange ? effectiveRange.start : 0;
@@ -309,11 +309,16 @@ async function handle(
         signal,
       });
       if (!contentResp.ok || !contentResp.body) {
+        await contentResp.body?.cancel().catch(() => {});
         throw new Error(
           `Failed to GET content for ${e.file.fileId}: ${contentResp.status}`,
         );
       }
-      if (partial && !rangeStartsAt(contentResp, within)) {
+      if (
+        partial &&
+        !rangeMatches(contentResp, within, within + want - 1, r.len)
+      ) {
+        await contentResp.body.cancel().catch(() => {});
         throw new Error(
           `Upstream ignored Range for ${e.file.fileId}: ${contentResp.status} ${contentResp.headers.get("content-range")}`,
         );
@@ -581,19 +586,39 @@ function findRegionIndex(regions: Region[], pos: number): number {
   return lo;
 }
 
-// Returns true if range position lies inside a re-encrypted c4gh header region.
-function isInsideC4ghHeader(regions: Region[], pos: number): boolean {
-  const idx = findRegionIndex(regions, pos);
-  const r = regions[idx];
-  if (!r) return false;
-  // Starting exactly at the header start is safe: the whole header is re-sent.
-  if (r.start >= pos || pos >= r.start + r.len) return false;
-  return r.kind === "static" && r.tag === "c4gh-header";
+// Returns true if the range starts inside a c4gh header or ends before its last byte.
+// Starting exactly at the header start is safe: the whole header is re-sent.
+function cutsC4ghHeader(
+  regions: Region[],
+  start: number,
+  end: number,
+): boolean {
+  const isHeader = (r: Region) =>
+    r.kind === "static" && r.tag === "c4gh-header";
+  const s = regions[findRegionIndex(regions, start)];
+  const e = regions[findRegionIndex(regions, end)];
+  return (
+    (isHeader(s) && start > s.start) ||
+    (isHeader(e) && end < e.start + e.len - 1)
+  );
 }
 
-// A ranged upstream answer must be a 206 starting where we asked; a 200 would
-// send the file from byte 0 at the right length. A longer tail is clamped.
-function rangeStartsAt(resp: Response, start: number): boolean {
-  const m = /^bytes (\d+)-\d+\//.exec(resp.headers.get("content-range") ?? "");
-  return resp.status === 206 && m !== null && Number(m[1]) === start;
+// A ranged upstream answer must be a 206 for this file covering what we asked;
+// a 200 would send the file from byte 0 at the right length. A longer tail is clamped.
+function rangeMatches(
+  resp: Response,
+  start: number,
+  end: number,
+  size: number,
+): boolean {
+  const m = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(
+    resp.headers.get("content-range")?.trim() ?? "",
+  );
+  return (
+    resp.status === 206 &&
+    m !== null &&
+    Number(m[1]) === start &&
+    Number(m[2]) >= end &&
+    (m[3] === "*" || Number(m[3]) === size)
+  );
 }
