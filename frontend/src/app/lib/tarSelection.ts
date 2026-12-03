@@ -18,11 +18,16 @@ export function canonicalOrder<T extends OrderKey>(files: readonly T[]): T[] {
   );
 }
 
+// BigInt() rather than 123n literals: the project targets ES2017.
+const FNV_OFFSET = BigInt("0xcbf29ce484222325");
+const FNV_PRIME = BigInt("0x100000001b3");
+const MASK_64 = BigInt("0xffffffffffffffff");
+
 export function fnv1a64Hex(s: string): string {
-  let h = 0xcbf29ce484222325n;
+  let h = FNV_OFFSET;
   for (const b of new TextEncoder().encode(s)) {
     h ^= BigInt(b);
-    h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
+    h = (h * FNV_PRIME) & MASK_64;
   }
   return h.toString(16).padStart(16, "0");
 }
@@ -70,8 +75,9 @@ export function encodeSelection(
   return bitmap.length < ranges.length ? bitmap : ranges;
 }
 
-// Accepts only the canonical form the encoder produces, so one selection has
-// exactly one spelling. Returns strictly increasing indices, or null.
+// Each encoding accepts only its canonical spelling; the encoder alone picks
+// the shorter one, so the route also accepts the longer, valid spelling.
+// Returns strictly increasing indices, or null.
 export function decodeSelection(sel: string, count: number): number[] | null {
   const body = sel.slice(1);
   if (sel[0] === "r") return decodeRanges(body, count);
