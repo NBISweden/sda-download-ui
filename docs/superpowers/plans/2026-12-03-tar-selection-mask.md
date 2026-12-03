@@ -17,7 +17,7 @@
 - Work in `frontend/`. The verification gate is `npm test && npm run lint && npm run format`, and all three must pass before each commit.
 - No new dependencies.
 - Branch `owls/124-bulk-download`. One commit per task, Conventional Commits, no `Claude-Session` trailer (repo convention). Stage only the task's files. Never stage `src/app/api/datasets/[datasetId]/download.tar/bench.local.test.ts`.
-- Constants in `src/app/lib/constants.ts`, exact values: `C4GH_HEADER_LEN = 124`, `HEADER_PREFETCH = 16`, `CONTENT_CHUNK_BYTES = 2 ** 30`, `MAX_SEL_LENGTH = 8000`. Each gets a one-line comment giving the why.
+- Constants in `src/app/lib/constants.ts`, exact values: `C4GH_HEADER_LEN = 124`, `HEADER_PREFETCH = 16`, `CONTENT_CHUNK_BYTES = 64 * 2 ** 20`, `MAX_SEL_LENGTH = 8000`. Each gets a one-line comment giving the why.
 - `TAR_LAYOUT_VERSION` becomes `"sda-tar-v2"`.
 - Exact error texts:
   - 409: `The dataset's file list has changed since the page was loaded. Reload the page and select again.`
@@ -42,7 +42,7 @@ Inputs the spec implies but does not test. Each has a test in the task named.
 **Files:**
 - Create: `frontend/src/app/lib/tarSelection.ts`
 - Create: `frontend/src/app/lib/tarSelection.test.ts`
-- Modify: `frontend/src/app/lib/constants.ts` (add `MAX_SEL_LENGTH`; leave `MAX_TAR_SELECTION` until Task 5)
+- Modify: `frontend/src/app/lib/constants.ts` (add `MAX_SEL_LENGTH`; leave `MAX_TAR_SELECTION` until Task 6)
 
 **Interfaces:**
 - Produces:
@@ -57,17 +57,18 @@ Inputs the spec implies but does not test. Each has a test in the task named.
   - `canonicalOrder sorts by filePath then fileId and does not mutate`: `[{fileId:"b",filePath:"x"},{fileId:"a",filePath:"x"},{fileId:"c",filePath:"a"}]` gives IDs `["c","a","b"]`.
   - `fingerprint matches FNV-1a 64 test vectors`: for a hashed string `s`, the test uses `fnv1a64Hex(s)`, exported for tests; `""` → `"cbf29ce484222325"`, `"a"` → `"af63dc4c8601ec8c"`.
   - `fingerprint changes on add, remove, id change and path change`: four assertions against a base list of 3 files.
+  - `fingerprint framing is unambiguous`: `[{fileId:"A",filePath:"a"},{fileId:"B",filePath:"b\nC\tc"}]` and `[{fileId:"A",filePath:"a\nB\tb"},{fileId:"C",filePath:"c"}]` give different fingerprints.
   - `round trip`: for count 13 (not a multiple of 8), `decodeSelection(encodeSelection(...), 13)` returns the selected indices for each of these selections: `{0}`, `{12}`, all 13, `{0,2,4,5,6,11}`.
   - `picks ranges for contiguous selections`: 5,000 contiguous of 40,000 gives `"r0-4999"`.
   - `picks bitmap for scattered selections and stays within budget`: every second file of 40,000 starts with `"b"` and has length ≤ 6,700.
-  - `rejects invalid sel`: `decodeSelection` returns `null` for each of `""`, `"x1"`, `"r"`, `"r5-3"`, `"r3.3"`, `"r2.1"`, `"r0-13"` (count 13), `"r01"`, a bitmap of the wrong byte length, and a bitmap with a padding bit set past `count`.
+  - `rejects invalid sel`: `decodeSelection` returns `null` for each of `""`, `"x1"`, `"r"`, `"r5-3"`, `"r3.3"`, `"r2.1"`, `"r0-13"` (count 13), `"r01"`, `"r99999999999999999999"`, a bitmap of the wrong byte length, a bitmap with a file bit set past `count`, and a non-canonical bitmap (for count 8, `"bAR"`, which Node decodes like `"bAQ"`).
   - `encodeSelection returns null for an empty selection`.
   - `buildTarDownloadUrl contains no file ID`: for 3 files with IDs `EGAF00000000001…3` selected, the URL matches `/\?sel=r0-2&v=[0-9a-f]{16}$/` and does not contain `"EGAF"`.
 
 - [ ] **Step 2: Run and confirm the tests fail**
   `npx vitest run src/app/lib/tarSelection.test.ts` → FAIL (module not found).
 
-- [ ] **Step 3: Implement `tarSelection.ts`.** FNV-1a 64 runs over the UTF-8 bytes of the canonical list (`fileId + "\t" + filePath` lines joined with `"\n"`):
+- [ ] **Step 3: Implement `tarSelection.ts`.** `fingerprint` hashes the UTF-8 of `JSON.stringify(ordered.map(f => [f.fileId, f.filePath]))` with FNV-1a 64:
 
   ```ts
   let h = 0xcbf29ce484222325n;
@@ -80,7 +81,7 @@ Inputs the spec implies but does not test. Each has a test in the task named.
 
   - **Ranges:** `r` + `a` or `a-b` joined with `.`, decimal, with no leading zeros.
   - **Bitmap:** `b` + base64url (no padding) of `ceil(count/8)` bytes, LSB-first. Use `Buffer`-free base64url so it works in the browser (`btoa` plus character replacement).
-  - **Decoding rejects:** any non-canonical form (leading zeros, overlap, non-increasing), an index ≥ `count`, a wrong bitmap length, and set padding bits.
+  - **Decoding rejects:** any non-canonical form (leading zeros, overlap, non-increasing), an index ≥ `count` (check bounds before expanding a range), a wrong bitmap length, set bits past `count`, and a bitmap that does not re-encode to exactly the input.
 
 - [ ] **Step 4: Run and confirm the tests pass.** The same command → PASS.
 
@@ -113,7 +114,7 @@ Inputs the spec implies but does not test. Each has a test in the task named.
 - Internally, `ResolvedEntry` becomes `{ file: DatasetFile; plan: PlannedEntry }`. The header bytes are no longer part of it; header regions are filled during streaming.
 
 **Behaviour to build** (spec §5.4, phase 1):
-- Order of checks: session and public key as today → `fileIds` present → 400 (outdated link) → `sel` or `v` missing, or `sel` longer than `MAX_SEL_LENGTH` → 400 → metadata + `fetchAll` listing (502 on failure, as today) → `canonicalOrder` → `fingerprint` ≠ `v` → 409 → `decodeSelection` returns `null` → 400.
+- Order of checks: session and public key as today → `fileIds` present → 400 (outdated link) → not exactly one `sel` and one `v`, `sel` longer than `MAX_SEL_LENGTH`, or `v` not matching `/^[0-9a-f]{16}$/` → 400 → metadata + `fetchAll` listing (502 on failure, as today) → `canonicalOrder` → `fingerprint` ≠ `v` → 409 → `decodeSelection` returns `null` → 400.
 - **Layout:** `planEntry(file.filePath, C4GH_HEADER_LEN + file.size, mtime)`. `buildRegions` takes the c4gh header length from `C4GH_HEADER_LEN`. The header region becomes a placeholder, filled during streaming, instead of carrying bytes.
 - **ETag:** SHA-256 over `sda-tar-v2\n`, `pemChecksum\n`, `mtime\n` and `C4GH_HEADER_LEN\n`, then a line `fileId\tsize\tfilePath\n` per entry. Truncate as today.
 - **Streaming:** when the generator reaches a c4gh-header region, it GETs that file's `/header` with the public key, as `probeOne` does today, and checks `byteLength === C4GH_HEADER_LEN`. On a mismatch it throws `Error("<fileId> has a data edit list; not supported in TAR yet")`. A non-OK `/header` throws too. Content regions use `file.size`; the existing exact-length check stays. Fetch headers one at a time in this task.
@@ -142,7 +143,7 @@ Inputs the spec implies but does not test. Each has a test in the task named.
   - `returns headers while every /header request is still pending`: `/header` mocks return a never-resolving promise; `GET` resolves with status 200 and `content-length: 3072`.
   - `HEAD with sel makes no /files calls` (Review Focus 5): the fetch spy shows zero URLs containing `/files/`.
   - `400 for any fileIds parameter` with the exact outdated-link text.
-  - `400 when sel is missing, malformed or longer than MAX_SEL_LENGTH`.
+  - `400 when sel is missing, malformed or longer than MAX_SEL_LENGTH`, `400 when v is malformed`, `400 when sel is given twice`.
   - `409 when v does not match` with the exact text.
   - `400 when the dataset has no files` (Review Focus 1): files `[]`, `sel=r0`.
   - `selects only the masked file`: `sel=r1` gives one entry, F2's path in the USTAR header, and `Content-Length` 2048.
@@ -152,7 +153,7 @@ Inputs the spec implies but does not test. Each has a test in the task named.
   - `empty file has no content fetch` (Review Focus 3): `size: 0`; no `/content` call, and the body length equals `Content-Length`.
   - `Range inside F2 content returns 206 and fetches only F2's header`: the fetch spy shows no `/files/f1/header`.
 - [ ] **Step 4: Run and confirm the new tests fail:** `npx vitest run 'src/app/api/datasets/[datasetId]/download.tar/route.test.ts'` → the new tests FAIL.
-- [ ] **Step 5: Implement the behaviour above** in `route.ts`, and add `C4GH_HEADER_LEN` to `constants.ts`. Keep `MAX_TAR_SELECTION` in `constants.ts` for now, because `DownloadOptionsMenu.tsx` still uses it until Task 5.
+- [ ] **Step 5: Implement the behaviour above** in `route.ts`, and add `C4GH_HEADER_LEN` to `constants.ts`. Keep `MAX_TAR_SELECTION` in `constants.ts` for now, because `DownloadOptionsMenu.tsx` still uses it until Task 6.
 - [ ] **Step 6: Run and confirm everything passes.** Same command → PASS. Then run the full gate.
 - [ ] **Step 7: Commit:** `feat(download): lay out TAR from the listing and select files by mask (#124)`.
 
@@ -172,7 +173,28 @@ Inputs the spec implies but does not test. Each has a test in the task named.
 - [ ] **Step 4: Run and confirm the tests pass**, then run the gate.
 - [ ] **Step 5: Commit:** `perf(download): prefetch c4gh headers while streaming TAR`.
 
-### Task 5: Client builds the masked URL
+### Task 5: Resume hardening (before the cap is lifted)
+
+**Files:** `route.ts`, `route.test.ts`
+
+These fix today's route too, and must land before Task 6 lifts the cap. For each item: write a failing test, implement, then confirm it passes.
+- **Strict upstream ranges:**
+  - tests: `aborts when a ranged upstream request returns 200`; `aborts when Content-Range does not match the request`
+  - change: a ranged `/content` response must be 206 with `content-range` starting `bytes <s>-<e>/` for the requested `s` and `e`
+- **`If-Match`:**
+  - test: `412 when If-Match does not match the ETag`
+  - change: when `if-match` is present and is neither `*` nor the ETag, return 412 with no body
+- **Header start:**
+  - test: `Range starting exactly at a c4gh header start returns 206`
+  - change: `isInsideC4ghHeader` uses `pos > r.start`
+  - also update `Range whose start lands inside entry 1's c4gh header → 200 full archive` to start one byte inside
+- **No transform:**
+  - test: `responses carry Cache-Control no-store, no-transform`
+- **Read-ahead:**
+  - test: `stream read-ahead is bounded`; assert that `Readable.from` is created with `objectMode: true` and `highWaterMark: 16`
+  - change: replace `256 * 1024` with `16` chunks, with a comment that this counts objects, not bytes
+- [ ] **Then:** run the gate and commit: `fix(download): harden TAR resume and bound read-ahead`.
+### Task 6: Client builds the masked URL and lifts the cap
 
 **Files:**
 - Modify: `frontend/src/app/components/DownloadOptionsMenu.tsx`
@@ -190,7 +212,7 @@ Inputs the spec implies but does not test. Each has a test in the task named.
 - [ ] **Step 2: Verify.** `grep -rn "MAX_TAR_SELECTION\|fileIds=" frontend/src` returns only `route.test.ts`'s outdated-link test. Then run the gate.
 - [ ] **Step 3: Commit:** `feat(download): request TAR with a selection mask instead of file IDs (#124)`.
 
-### Task 6: Measure on the dev stack (no product code)
+### Task 7: Measure on the dev stack (no product code)
 
 **Files:**
 - Throwaway: `bench.local.test.ts` (never committed)
@@ -201,34 +223,14 @@ Inputs the spec implies but does not test. Each has a test in the task named.
 - [ ] **Step 3: Resume.** Interrupt a 200-file TAR inside content and resume with `Range` + `If-Range`. Expected: 206, and `tar -tf` on the joined file lists 200 entries.
 - [ ] **Step 4: Write the numbers** into the review doc next to the old 3.4 / 8.8 / 47.6 s, then commit the doc only: `docs(download): record TAR timings after the #124 change`.
 
-### Task 7 (phase 2): Content in chunks, strict upstream ranges
+### Task 8 (phase 2): Content in chunks
 
 **Files:** `route.ts`, `route.test.ts`, `constants.ts` (add `CONTENT_CHUNK_BYTES`)
 
 - [ ] **Step 1: Write the failing tests.** Mock `@/app/lib/constants` with `CONTENT_CHUNK_BYTES: 8`.
   - `fetches content in chunks`: F2's 20 bytes are fetched with the ranges `0-7`, `8-15` and `16-19`.
-  - `aborts when a ranged upstream request returns 200`.
-  - `aborts when Content-Range does not match the request`.
 - [ ] **Step 2: Run and confirm they fail.**
-- [ ] **Step 3: Implement.** Each content region is fetched as consecutive `Range` requests of at most `CONTENT_CHUNK_BYTES`. Each ranged response must be 206 with `content-range` starting `bytes <s>-<e>/` for the requested `s` and `e`. The existing per-region length check still applies.
+- [ ] **Step 3: Implement.** Each content region is fetched as consecutive `Range` requests of at most `CONTENT_CHUNK_BYTES`. Task 5's 206 check applies to each chunk.
 - [ ] **Step 4: Run and confirm the tests pass**, then run the gate.
-- [ ] **Step 5: Commit:** `fix(download): fetch TAR content in chunks and verify upstream ranges`.
+- [ ] **Step 5: Commit:** `fix(download): fetch TAR content in 64 MiB chunks`.
 
-### Task 8 (phase 3): Firefox resume hardening
-
-**Files:** `route.ts`, `route.test.ts`
-
-For each item: write a failing test, implement, then confirm it passes.
-- **`If-Match`:**
-  - test: `412 when If-Match does not match the ETag`
-  - change: when `if-match` is present and is neither `*` nor the ETag, return 412 with no body
-- **Header start:**
-  - test: `Range starting exactly at a c4gh header start returns 206`
-  - change: `isInsideC4ghHeader` uses `pos > r.start`
-  - also update `Range whose start lands inside entry 1's c4gh header → 200 full archive` to start one byte inside
-- **No transform:**
-  - test: `responses carry Cache-Control no-store, no-transform`
-- **Read-ahead:**
-  - test: `stream read-ahead is bounded`; assert that `Readable.from` is created with `objectMode: true` and `highWaterMark: 16`
-  - change: replace `256 * 1024` with `16` chunks, with a comment that this counts objects, not bytes
-- [ ] **Then:** run the gate and commit: `fix(download): make TAR resume work with Firefox`.

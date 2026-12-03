@@ -22,7 +22,7 @@ We want Firefox and Safari users to download large selections as one resumable T
 - No file-count cap.
 
 **Non-goals**
-- **Files whose archived Crypt4GH header has a data edit list.** These fail with a clear error. Supporting them is a follow-up (§9).
+- **Files whose archived Crypt4GH header has a data edit list.** These fail with a clear error. This is a regression: today's route measures each header, so such files work. Accepted by the team; support is a follow-up (§9).
 - **Token refresh for long downloads** (#103).
 - **POST with a server-stored manifest, Service Worker archives, `sda-cli` list export.**
 - **Duplicate `filePath`s and path sanitising** (findings 14–15). These get their own issue.
@@ -72,6 +72,7 @@ New module `frontend/src/app/lib/tarSelection.ts`, used by both the client and t
 There are two encodings. The client produces both and sends the shorter one.
 - **Ranges:** `r` followed by ranges separated by `.`. Each range is `a` or `a-b` (inclusive), and the ranges are strictly increasing and non-overlapping. Example: `r0-4999.5100.5200-5300`. Only unreserved URL characters are used.
 - **Bitmap:** `b` followed by base64url (no padding) of `ceil(count / 8)` bytes. Bit `i` is file `i`, least significant bit first within each byte. Bits past `count` are zero.
+- **Canonical only.** Decimal numbers have no leading zeros and are bounds-checked before any range is expanded. A bitmap must re-encode to exactly the input (Node decodes both `AQ` and `AR` to `0x01`).
 
 The worst case for 40,000 files is 6,667 characters. Typical selections need a few dozen.
 
@@ -79,7 +80,7 @@ The worst case for 40,000 files is 6,667 characters. Typical selections need a f
 
 ### 5.3 Fingerprint parameter `v`
 
-`v` is a 64-bit FNV-1a hash, as 16 hex characters, over the canonical-order list. The list has one line per file, `fileId` + `\t` + `filePath`, joined with `\n`.
+`v` is a 64-bit FNV-1a hash, as 16 lowercase hex characters, over the UTF-8 of `JSON.stringify` of the canonical-order list as `[fileId, filePath]` pairs. JSON framing is unambiguous; a tab and newline join is not, because paths may contain those characters (Codex review).
 - It is implemented once in `tarSelection.ts` as a synchronous pure function, and used by both client and route.
 - The hash input is the canonical order itself. Any change that could move a position therefore changes `v`: an added, removed or renamed file, or a different ID. Paging order and page size do not.
 - *Our call:* FNV-1a instead of SHA-256. `v` detects accidental change; it is not a security control. A synchronous hash works in any browser context, including plain HTTP where `crypto.subtle` is missing, and needs no async step in the client.
@@ -88,7 +89,7 @@ The worst case for 40,000 files is 6,667 characters. Typical selections need a f
 
 Before the response, the route makes **no per-file backend calls**:
 
-1. Reject a `sel` longer than 8,000 characters (400).
+1. Require exactly one `sel` and one `v`. `sel` longer than 8,000 characters, or `v` not 16 lowercase hex characters → 400.
 2. Fetch dataset metadata (for `mtime`, as today) and list the dataset with `pageSize=1000` (§5.8). Apply `canonicalOrder` and compute the fingerprint.
 3. Fingerprint differs from `v` → **409**: "The dataset's file list has changed since the page was loaded. Reload the page and select again." Any change gives 409 until reload. This is inherent in a positional mask.
 4. Decode `sel` against `count`. Malformed, out of range, not increasing, wrong bitmap length, non-zero padding bits, or empty → **400**.
@@ -99,7 +100,8 @@ Before the response, the route makes **no per-file backend calls**:
 **While streaming:**
 - **Headers are fetched just in time,** with a prefetch window: up to `HEADER_PREFETCH = 16` header requests in flight ahead of the stream position, in order. The memory used is negligible. A Range request that starts mid-archive fetches headers only from its start entry onwards.
 - **Every header is checked.** A header whose length is not `C4GH_HEADER_LEN` aborts the stream. The route logs the `fileId` and says "has a data edit list; not supported in TAR yet". The response has already started, so the user sees a failed download. That is the accepted limitation until §9.
-- **Content is fetched in chunks:** `Range` requests of at most `CONTENT_CHUNK_BYTES = 1 GiB`, so that no upstream response comes near download v2's 30-min cut-off. Every ranged response must be 206 with a matching `Content-Range`. Anything else aborts the stream (finding 13). The existing exact-length check stays.
+- **Every ranged upstream response must be 206 with a matching `Content-Range`.** Anything else aborts the stream (finding 13). Otherwise an upstream that ignores `Range` would deliver the wrong bytes at the right length. The existing exact-length check stays.
+- **Content is fetched in chunks** (phase 2): `Range` requests of at most `CONTENT_CHUNK_BYTES = 64 MiB`. Download v2 cuts every response after 30 min, so a chunk must finish even for a slow client: 64 MiB in 30 min is 0.3 Mbit/s (1 GiB would need 4.8 Mbit/s).
 
 **Removed:**
 - **`?fileIds=`.** It now answers 400 with "This download link is outdated. Reload the page and select again." Old resumes could not have continued anyway, because the layout version changed.
@@ -115,7 +117,7 @@ Before the response, the route makes **no per-file backend calls**:
 ### 5.6 Constants (`lib/constants.ts`)
 
 - `MAX_TAR_SELECTION` is removed.
-- New: `C4GH_HEADER_LEN = 124`, `HEADER_PREFETCH = 16`, `CONTENT_CHUNK_BYTES = 2 ** 30`, `MAX_SEL_LENGTH = 8000`. Each has a one-line comment giving the why.
+- New: `C4GH_HEADER_LEN = 124`, `HEADER_PREFETCH = 16`, `CONTENT_CHUNK_BYTES = 64 * 2 ** 20`, `MAX_SEL_LENGTH = 8000`. Each has a one-line comment giving the why.
 
 ### 5.7 What still limits a download
 
@@ -127,9 +129,9 @@ Before the response, the route makes **no per-file backend calls**:
 
 `fetchDatasetFiles` (`actions/datasets.ts:81-104`) sends `pageSize=1000`. This also speeds up the dataset page itself.
 
-### 5.9 Phase 3: Firefox resume hardening
+### 5.9 Resume hardening (phase 1, before the cap is lifted)
 
-These are independent of the above, but they matter for the large downloads it enables:
+These fix today's route too. They must ship with the cap removal: large downloads are the ones that get paused, and an unbounded read-ahead lets one slow client hold gigabytes.
 - Answer 412 on an `If-Match` that does not match (finding 6).
 - Allow resuming exactly at a header start (`pos > r.start` in `isInsideC4ghHeader`, finding 9).
 - Set `Cache-Control: no-store, no-transform`, so Next.js compression cannot gzip the TAR (finding 11).
@@ -137,9 +139,8 @@ These are independent of the above, but they matter for the large downloads it e
 
 ## 6. Phases
 
-1. **Selection and layout (the #124 core and the demo):** §5.1–5.6 and §5.8, except content chunking.
-2. **Upstream robustness:** content chunks and the 206/`Content-Range` check (§5.4, "Content is fetched in chunks").
-3. **Firefox resume hardening:** §5.9.
+1. **Selection, layout and resume hardening (the #124 core and the demo):** §5.1–5.6, §5.8, §5.9 and the 206/`Content-Range` check. The cap is removed last.
+2. **Content chunks** (§5.4).
 
 ## 7. Acceptance criteria and checks
 
@@ -164,11 +165,13 @@ Verification gate, from `frontend/`: `npm test`, `npm run lint`, `npm run format
 - **Dev stack sanity check** (throwaway): for every file of the 40,000-file dataset, listing `size` = `HEAD /content` `Content-Length` and the `/header` length = 124. The backend code already says both (§3); this confirms the dev data, and no runtime fallback is planned.
 - **Dev stack measurement** (throwaway `bench.local.test.ts` pattern): time to first byte for 200, 5,000 and 40,000 files via `sel`, recorded next to the old 3.4 / 8.8 / 47.6 s. Expected: about equal across sizes, close to the listing time. A resume inside content returns 206, and the joined TAR lists every file (`tar -tf`).
 
-**Phase 2:** route tests for chunk boundaries (a file larger than `CONTENT_CHUNK_BYTES`, with the constant lowered in the test) and for an upstream 200 to a ranged request aborting the stream.
+Also in phase 1: one route test per item in §5.9, and an upstream 200 to a ranged request aborts the stream.
 
-**Phase 3:** one route test per item in §5.9.
+**Phase 2:** route tests for chunk boundaries (a file larger than `CONTENT_CHUNK_BYTES`, with the constant lowered in the test).
 
-**Not checkable locally:** a real Firefox pause and resume, and behaviour behind the staging proxies. Do these in staging.
+**Not checkable locally:** a real Firefox pause and resume, and behaviour behind the staging proxies. Do these in staging. The dev fixture stores one body and header for all 40,000 files, so it cannot catch swapped payloads; the route tests use distinct files for that.
+
+**Known limitation, not fixed here:** a resume whose saved offset falls inside a Crypt4GH header gets a 200, and Firefox cancels it. SDA re-encrypts with a fresh ephemeral key on every call, so header bytes differ between requests and the route cannot splice them. The chance is the header share of the archive (124 bytes per file): negligible for large files, real for many tiny ones. A fix needs deterministic re-encryption from SDA.
 
 ## 8. Demo for Day 2
 
@@ -194,3 +197,11 @@ First find out how common edit lists are in BP and production archives.
 ## 11. Open question for the room
 
 Does a positional mask count as "no file IDs in the URL" in #124's sense, or does it only meet the letter of it?
+
+## 12. Codex review of this design (2026-12-03)
+
+Codex (`gpt-6.2-astra`, xhigh) said "not ready to plan as written". How we handled it:
+- **Fixed here:** ambiguous fingerprint framing (§5.3); wire grammar and canonical bitmaps (§5.2, §5.4); upstream 206 check, bounded read-ahead, `If-Match`, `no-transform` moved into phase 1 (§5.9, §6); chunk size 1 GiB → 64 MiB.
+- **Accepted as known:** edit-list regression (§2, §9); resume inside a header (§7); about 20 MiB of planned TAR headers per 40,000-file request.
+- **For the room:** the UI selects one page at a time (at most 120 visible files per click), so 5,000 files take 42 clicks; and whether a reversible positional mask meets #124 (§11).
+- **Not adopted:** a POST that issues a signed cookie scoped to the GET path. It keeps the selection out of the URL, but adds signing keys and cookie limits; revisit if the room reads #124 as selection privacy.
