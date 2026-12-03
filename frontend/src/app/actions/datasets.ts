@@ -84,12 +84,13 @@ export async function fetchDatasetFiles(
   pageToken?: string,
 ): Promise<DatasetFilesResponse> {
   const { sdaBaseUrl } = await getConfig();
-  const params = new URLSearchParams();
+  // API maximum (pagination.go:46): 40 calls instead of 400 for 40,000 files.
+  const params = new URLSearchParams({ pageSize: "1000" });
   if (pageToken) {
     params.set("pageToken", pageToken);
   }
   const baseUrl = `${sdaBaseUrl}/datasets/${datasetId}/files`;
-  const response = await fetch(baseUrl + (params.size ? `?${params}` : ""), {
+  const response = await fetch(`${baseUrl}?${params}`, {
     headers: {
       Authorization: `Bearer ${token}`,
     },
