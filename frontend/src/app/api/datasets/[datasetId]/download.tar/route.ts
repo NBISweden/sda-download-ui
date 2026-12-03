@@ -194,6 +194,16 @@ async function handle(
   const regions = buildRegions(resolved, totalLen);
   const etag = computeTarEtag(resolved, sessionData.publicKey.pemChecksum);
 
+  // Firefox resumes with If-Match, not If-Range: a changed archive must fail, not splice.
+  const ifMatch = request.headers.get("if-match");
+  if (
+    ifMatch &&
+    ifMatch.trim() !== "*" &&
+    !ifMatch.split(",").some((t) => t.trim() === etag)
+  ) {
+    return new Response(null, { status: 412 });
+  }
+
   // If-Range only honors the Range when the validator still matches.
   const ifRange = request.headers.get("if-range");
   const honorRange = !ifRange || ifRange === etag;
@@ -206,7 +216,7 @@ async function handle(
       {
         status: 416,
         headers: {
-          "cache-control": "no-store",
+          "cache-control": "no-store, no-transform",
           "content-range": `bytes */${totalLen}`,
         },
       },
@@ -227,7 +237,8 @@ async function handle(
   const responseHeaders = new Headers({
     "content-type": "application/x-tar",
     "accept-ranges": "bytes",
-    "cache-control": "no-store",
+    // no-transform: compression would break Content-Length and Range offsets.
+    "cache-control": "no-store, no-transform",
     etag,
     "content-disposition": buildContentDisposition(`${datasetId}.tar`),
     "content-length": String(length),
@@ -302,6 +313,11 @@ async function handle(
           `Failed to GET content for ${e.file.fileId}: ${contentResp.status}`,
         );
       }
+      if (partial && !rangeStartsAt(contentResp, within)) {
+        throw new Error(
+          `Upstream ignored Range for ${e.file.fileId}: ${contentResp.status} ${contentResp.headers.get("content-range")}`,
+        );
+      }
       const reader = contentResp.body.getReader();
       let streamed = 0;
       try {
@@ -346,8 +362,10 @@ async function handle(
   // down receiving the TAR, the socket fills up, Node stops asking the
   // generator for more, and the generator stops fetching from upstream.
   // We get end-to-end backpressure without any manual buffering logic.
+  // Object mode: highWaterMark counts chunks, not bytes, so keep it small.
   const nodeReadable = Readable.from(emitTar(), {
-    highWaterMark: 256 * 1024,
+    objectMode: true,
+    highWaterMark: 16,
   });
 
   // Surface any upstream failure mid-stream by tearing the response down.
@@ -568,6 +586,14 @@ function isInsideC4ghHeader(regions: Region[], pos: number): boolean {
   const idx = findRegionIndex(regions, pos);
   const r = regions[idx];
   if (!r) return false;
-  if (r.start > pos || pos >= r.start + r.len) return false;
+  // Starting exactly at the header start is safe: the whole header is re-sent.
+  if (r.start >= pos || pos >= r.start + r.len) return false;
   return r.kind === "static" && r.tag === "c4gh-header";
+}
+
+// A ranged upstream answer must be a 206 starting where we asked; a 200 would
+// send the file from byte 0 at the right length. A longer tail is clamped.
+function rangeStartsAt(resp: Response, start: number): boolean {
+  const m = /^bytes (\d+)-\d+\//.exec(resp.headers.get("content-range") ?? "");
+  return resp.status === 206 && m !== null && Number(m[1]) === start;
 }
