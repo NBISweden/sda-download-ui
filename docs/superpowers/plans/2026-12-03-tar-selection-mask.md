@@ -35,6 +35,22 @@ Inputs the spec implies but does not test. Each has a test in the task named.
 4. **The client disconnects mid-stream while headers are prefetched:** every in-flight `/header` fetch gets an aborted signal. → Task 4
 5. **`HEAD` with a valid `sel`:** returns the headers and makes no `/files/...` call at all. → Task 3
 
+
+## PR stack (team decision 2026-12-03)
+
+One idea per draft PR, each based on the previous branch. Execution order: Task 5, then 1–4, then 6–7. Task 8 comes later.
+
+| PR | Branch | Tasks | Base |
+|---|---|---|---|
+| 0 | `owls/124-bulk-download` | design, review, plan (docs only) | `develop` |
+| 1 | `owls/124-1-resume-hardening` | 5, against **today's** route and `fileIds` tests | PR 0 |
+| 2 | `owls/124-2-selection` | 1, 2 | PR 1 |
+| 3 | `owls/124-3-route-from-listing` | 3, 4; Task 5's tests move to `sel` | PR 2 |
+| 4 | `owls/124-4-client` | 6; Task 7's numbers go in the PR text | PR 3 |
+
+- **PR text:** short and plain, at most about 15 lines: problem (one sentence), change (2–3 bullets), how it was tested, where to start reading, and what AI did versus what people checked. Link to the design; don't repeat it.
+- **Codex review:** every branch gets `codex review --base <base>` before its PR opens. Real findings are fixed in the same branch.
+
 ---
 
 ### Task 1: Shared selection module
@@ -118,6 +134,7 @@ Inputs the spec implies but does not test. Each has a test in the task named.
 - **Layout:** `planEntry(file.filePath, C4GH_HEADER_LEN + file.size, mtime)`. `buildRegions` takes the c4gh header length from `C4GH_HEADER_LEN`. The header region becomes a placeholder, filled during streaming, instead of carrying bytes.
 - **ETag:** SHA-256 over `sda-tar-v2\n`, `pemChecksum\n`, `mtime\n` and `C4GH_HEADER_LEN\n`, then a line `fileId\tsize\tfilePath\n` per entry. Truncate as today.
 - **Streaming:** when the generator reaches a c4gh-header region, it GETs that file's `/header` with the public key, as `probeOne` does today, and checks `byteLength === C4GH_HEADER_LEN`. On a mismatch it throws `Error("<fileId> has a data edit list; not supported in TAR yet")`. A non-OK `/header` throws too. Content regions use `file.size`; the existing exact-length check stays. Fetch headers one at a time in this task.
+- **Keep Task 5's behaviour** (PR 1): its tests move to `sel` and still pass.
 - **Delete:** `probeAll`, `probeOne`, the content HEAD, the no-parameter whole-dataset branch, and `MAX_TAR_SELECTION` (both checks).
 
 - [ ] **Step 1: Update the fixtures and helpers in `route.test.ts`.**
