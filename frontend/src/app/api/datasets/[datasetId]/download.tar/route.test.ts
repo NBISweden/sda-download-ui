@@ -3,7 +3,12 @@ import { GET, HEAD } from "./route";
 import { Readable } from "node:stream";
 import { NextRequest } from "next/server";
 import type { SessionData } from "@/app/lib/serverToken";
-import { MAX_TAR_SELECTION } from "@/app/lib/constants";
+import { MAX_SEL_LENGTH } from "@/app/lib/constants";
+import {
+  canonicalOrder,
+  encodeSelection,
+  fingerprint,
+} from "@/app/lib/tarSelection";
 
 const sdaBaseUrl = "http://test.local";
 
@@ -51,6 +56,8 @@ const datasetState: {
   filesError: null,
 };
 
+const BASE_METADATA = datasetState.metadata;
+
 vi.mock(import("@/app/actions/datasets"), async (importOriginal) => {
   const actual = await importOriginal();
   return {
@@ -88,9 +95,10 @@ const F2: MockFile = {
   downloadUrl: "",
 };
 
-const F1_HEADER = new Uint8Array([1, 2, 3, 4]);
+// Re-encrypted headers without an edit list are always 124 bytes.
+const F1_HEADER = new Uint8Array(124).fill(1);
 const F1_CONTENT = new Uint8Array(10).map((_, i) => 10 + i);
-const F2_HEADER = new Uint8Array([5, 6, 7, 8, 9]);
+const F2_HEADER = new Uint8Array(124).fill(2);
 const F2_CONTENT = new Uint8Array(20).map((_, i) => 50 + i);
 
 // Per file the layout is: ustar(512) + c4ghHeader + content + pad → 1024 each.
@@ -143,16 +151,6 @@ function defaultUpstream(
       status: 200,
       headers: { "content-length": String(F2_HEADER.length) },
     });
-  if (url.endsWith("/files/f1/content") && method === "HEAD")
-    return new Response(null, {
-      status: 200,
-      headers: { "content-length": String(F1_CONTENT.length) },
-    });
-  if (url.endsWith("/files/f2/content") && method === "HEAD")
-    return new Response(null, {
-      status: 200,
-      headers: { "content-length": String(F2_CONTENT.length) },
-    });
   if (url.endsWith("/files/f1/content") && method === "GET")
     return rangeSlice(F1_CONTENT);
   if (url.endsWith("/files/f2/content") && method === "GET")
@@ -174,8 +172,19 @@ function installDefaultFetch() {
   });
 }
 
-function tarUrl() {
-  return new URL("http://localhost/api/datasets/ds1/download.tar");
+// Selects every file in datasetState.files, as the client would.
+function selAll() {
+  const ordered = canonicalOrder(datasetState.files);
+  return {
+    sel: encodeSelection(ordered, new Set(ordered.map((f) => f.fileId))) ?? "",
+    v: fingerprint(ordered),
+  };
+}
+
+function tarUrl(query: Record<string, string> = selAll()) {
+  const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+  for (const [k, val] of Object.entries(query)) url.searchParams.append(k, val);
+  return url;
 }
 
 function rangeReq(range: string, extra: Record<string, string> = {}) {
@@ -185,11 +194,9 @@ function rangeReq(range: string, extra: Record<string, string> = {}) {
   };
 }
 
-function makeReq(opts: { fileIds?: string } = {}) {
-  const url = tarUrl();
-  if (opts.fileIds !== undefined) url.searchParams.set("fileIds", opts.fileIds);
+function makeReq(query?: Record<string, string>) {
   return {
-    req: new NextRequest(url),
+    req: new NextRequest(tarUrl(query)),
     params: Promise.resolve({ datasetId: "ds1" }),
   };
 }
@@ -232,6 +239,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     vi.restoreAllMocks();
     sessionState.current = null;
     datasetState.metadataError = null;
+    datasetState.metadata = BASE_METADATA;
     datasetState.filesError = null;
     datasetState.files = [F1, F2];
   });
@@ -265,62 +273,72 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     await expect(resp.json()).resolves.toMatchObject({ status: 400 });
   });
 
-  test("400 when fileIds query parameter is empty / whitespace-only", async () => {
+  test("400 for any fileIds parameter", async () => {
     sessionState.current = validSession;
-    const { req, params } = makeReq({ fileIds: " , ," });
-    const resp = await GET(req, { params });
+    for (const query of [{ fileIds: "f1" }, { ...selAll(), fileIds: "f1" }]) {
+      const resp = await GET(makeReq(query).req, { params: makeReq().params });
+      expect(resp.status).toBe(400);
+      await expect(resp.json()).resolves.toMatchObject({
+        error:
+          "This download link is outdated. Reload the page and select again.",
+      });
+    }
+  });
+
+  test("400 when sel is missing, malformed or longer than MAX_SEL_LENGTH", async () => {
+    sessionState.current = validSession;
+    const { v } = selAll();
+    const queries: Record<string, string>[] = [
+      { v },
+      { sel: "x1", v },
+      { sel: "r0-5", v },
+      { sel: "r" + "1".repeat(MAX_SEL_LENGTH), v },
+    ];
+    for (const query of queries) {
+      const resp = await GET(makeReq(query).req, { params: makeReq().params });
+      expect(resp.status).toBe(400);
+    }
+  });
+
+  test("400 when v is malformed", async () => {
+    sessionState.current = validSession;
+    for (const v of ["", "XYZ", "ABCDEF0123456789", "0".repeat(17)]) {
+      const resp = await GET(makeReq({ sel: "r0-1", v }).req, {
+        params: makeReq().params,
+      });
+      expect(resp.status).toBe(400);
+    }
+  });
+
+  test("400 when sel is given twice", async () => {
+    sessionState.current = validSession;
+    const url = tarUrl();
+    url.searchParams.append("sel", "r0");
+    const resp = await GET(new NextRequest(url), { params: makeReq().params });
     expect(resp.status).toBe(400);
   });
 
-  test("400 when fileIds exceeds the per-request maximum", async () => {
+  test("409 when v does not match", async () => {
     sessionState.current = validSession;
-    const ids = Array.from(
-      { length: MAX_TAR_SELECTION + 1 },
-      (_, i) => `f${i}`,
-    ).join(",");
-    const { req, params } = makeReq({ fileIds: ids });
-    const resp = await GET(req, { params });
-    expect(resp.status).toBe(400);
-  });
-
-  test("400 when the whole dataset exceeds the per-request maximum", async () => {
-    sessionState.current = validSession;
-    // No fileIds → archive every file. Make the dataset bigger than the cap.
-    datasetState.files = Array.from(
-      { length: MAX_TAR_SELECTION + 1 },
-      (_, i) => ({
-        fileId: `f${i}`,
-        filePath: `path/${i}.c4gh`,
-        size: 1,
-        decryptedSize: 1,
-        checksums: [],
-        downloadUrl: "",
-      }),
-    );
-    const { req, params } = makeReq();
-    const resp = await GET(req, { params });
-    expect(resp.status).toBe(400);
+    const { sel } = selAll();
+    const resp = await GET(makeReq({ sel, v: "0123456789abcdef" }).req, {
+      params: makeReq().params,
+    });
+    expect(resp.status).toBe(409);
     await expect(resp.json()).resolves.toMatchObject({
-      error: expect.stringContaining(`capped at ${MAX_TAR_SELECTION}`),
-      status: 400,
+      error:
+        "The dataset's file list has changed since the page was loaded. Reload the page and select again.",
     });
   });
 
-  test("400 when fileIds selection matches no files in dataset", async () => {
-    sessionState.current = validSession;
-    const { req, params } = makeReq({ fileIds: "does-not-exist" });
-    const resp = await GET(req, { params });
-    expect(resp.status).toBe(400);
-  });
-
-  test("400 when dataset has no files", async () => {
+  test("400 when the dataset has no files", async () => {
     sessionState.current = validSession;
     datasetState.files = [];
-    const { req, params } = makeReq();
-    const resp = await GET(req, { params });
+    const resp = await GET(makeReq({ sel: "r0", v: fingerprint([]) }).req, {
+      params: makeReq().params,
+    });
     expect(resp.status).toBe(400);
   });
-
   // --- Pre-stream upstream failures translate cleanly ---
 
   test("502 when dataset metadata fetch fails before streaming starts", async () => {
@@ -444,20 +462,6 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     expect(first).toEqual(second);
   });
 
-  test("fileIds selection filters the archive to a single entry", async () => {
-    sessionState.current = validSession;
-    installDefaultFetch();
-    const { req, params } = makeReq({ fileIds: "f2" });
-    const resp = await GET(req, { params });
-    expect(resp.status).toBe(200);
-
-    const body = await readAll(resp.body);
-    // single entry (1024) + trailer (1024) = 2048
-    expect(body.byteLength).toBe(2048);
-    expect(body.subarray(512, 517)).toEqual(F2_HEADER);
-    expect(body.subarray(517, 537)).toEqual(F2_CONTENT);
-  });
-
   // --- Outgoing request shape ---
 
   test("sends the recipient public key only on /header requests", async () => {
@@ -509,94 +513,41 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     expect(body.byteLength).toBe(TOTAL);
   });
 
-  test("Content-Length adjusts to the selection", async () => {
-    sessionState.current = validSession;
-    installDefaultFetch();
-    const { req, params } = makeReq({ fileIds: "f2" });
-    const resp = await GET(req, { params });
-    // single entry (1024) + trailer (1024) = 2048
-    expect(resp.headers.get("content-length")).toBe("2048");
-  });
-
   // --- Preflight surfaces real upstream status, not a blanket 502 ----------
 
-  test("forwards the upstream status when /header GET fails during preflight", async () => {
+  test("aborts the stream when /header fails mid-stream", async () => {
     sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : (input as Request).url;
+      const url = String(input instanceof Request ? input.url : input);
       const method = (init?.method || "GET").toUpperCase();
-
-      if (url.endsWith("/files/f1/header") && method === "GET") {
-        return Promise.resolve(
-          new Response(
-            JSON.stringify({
-              title: "Forbidden",
-              status: 403,
-              detail: "No access to this file.",
-            }),
-            {
-              status: 403,
-              headers: { "content-type": "application/problem+json" },
-            },
-          ),
-        );
-      }
-      // everything else: default behaviour
+      if (url.endsWith("/files/f1/header"))
+        return Promise.resolve(new Response("forbidden", { status: 403 }));
       return Promise.resolve(defaultUpstream(url, method));
     });
-
     const { req, params } = makeReq();
     const resp = await GET(req, { params });
-    expect(resp.status).toBe(403);
-    await expect(resp.json()).resolves.toMatchObject({
-      error: "No access to this file.",
-      status: 403,
-    });
+    expect(resp.status).toBe(200);
+    await expect(readAll(resp.body)).rejects.toThrow();
   });
-
-  test("forwards the upstream status when /content HEAD fails during preflight", async () => {
+  test("aborts the stream when the /header fetch rejects", async () => {
     sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : (input as Request).url;
+      const url = String(input instanceof Request ? input.url : input);
       const method = (init?.method || "GET").toUpperCase();
-
-      if (url.endsWith("/files/f2/content") && method === "HEAD") {
-        return Promise.resolve(new Response("nope", { status: 500 }));
-      }
+      if (url.endsWith("/header"))
+        return Promise.reject(new Error("ECONNREFUSED"));
       return Promise.resolve(defaultUpstream(url, method));
     });
-
     const { req, params } = makeReq();
     const resp = await GET(req, { params });
-    expect(resp.status).toBe(500);
-    await expect(resp.json()).resolves.toMatchObject({ status: 500 });
+    expect(resp.status).toBe(200);
+    await expect(readAll(resp.body)).rejects.toThrow();
   });
-
-  test("502 when the preflight fetch itself rejects (network failure)", async () => {
-    sessionState.current = validSession;
-    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("ECONNREFUSED"));
-    const { req, params } = makeReq();
-    const resp = await GET(req, { params });
-    expect(resp.status).toBe(502);
-    await expect(resp.json()).resolves.toMatchObject({
-      error: expect.stringContaining("ECONNREFUSED"),
-      status: 502,
-    });
-  });
-
   // --- Mid-stream content shortfall is treated as a failure ----------------
 
-  test("aborts the stream when /content delivers fewer bytes than HEAD advertised", async () => {
+  test("aborts the stream when /content delivers fewer bytes than the listing size", async () => {
     sessionState.current = validSession;
     const consoleError = vi
       .spyOn(console, "error")
@@ -610,7 +561,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
             : (input as Request).url;
       const method = (init?.method || "GET").toUpperCase();
 
-      // /content HEAD claims F1_CONTENT.length, but the GET delivers half.
+      // The listing says F1_CONTENT.length, but the GET delivers half.
       if (url.endsWith("/files/f1/content") && method === "GET") {
         return Promise.resolve(
           new Response(F1_CONTENT.subarray(0, F1_CONTENT.length / 2), {
@@ -635,18 +586,18 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     );
   });
 
-  test("aborts preflight upstream fetches when the client disconnects", async () => {
+  test("aborts upstream fetches when the client disconnects mid-stream", async () => {
     sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
 
     const ac = new AbortController();
     const seenSignals: AbortSignal[] = [];
 
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
       if (init?.signal) seenSignals.push(init.signal);
-
       return new Promise<Response>((_, reject) => {
         const signal = init?.signal;
-        if (!signal) return; // never resolves; we want this to fail loudly if it ever happens
+        if (!signal) return; // never resolves; fails loudly if a fetch has no signal
         const onAbort = () => {
           const err = new Error("aborted") as Error & { name: string };
           err.name = "AbortError";
@@ -657,23 +608,149 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
       });
     });
 
-    const url = tarUrl();
-    const req = new NextRequest(url, { signal: ac.signal });
-    const params = Promise.resolve({ datasetId: "ds1" });
+    const req = new NextRequest(tarUrl(), { signal: ac.signal });
+    const resp = await GET(req, {
+      params: Promise.resolve({ datasetId: "ds1" }),
+    });
+    expect(resp.status).toBe(200);
 
-    const pending = GET(req, { params });
+    const reading = readAll(resp.body);
+    await vi.waitFor(() => expect(seenSignals.length).toBeGreaterThan(0));
     ac.abort();
+    await expect(reading).rejects.toThrow();
 
-    const resp = await pending;
-    expect(resp.status).toBe(400);
-
-    // At least one upstream fetch was made and every one of them
-    // received a signal that aborts when the client request aborts.
-    expect(seenSignals.length).toBeGreaterThan(0);
     for (const s of seenSignals) {
       expect(s).toBeInstanceOf(AbortSignal);
       expect(s.aborted).toBe(true);
     }
+  });
+  // --- Layout from the listing: no per-file calls before the response ---
+
+  test("returns headers while every /header request is still pending", async () => {
+    sessionState.current = validSession;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith("/header")) return new Promise<Response>(() => {});
+      return Promise.resolve(
+        defaultUpstream(url, (init?.method || "GET").toUpperCase()),
+      );
+    });
+    const { req, params } = makeReq();
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(200);
+    expect(resp.headers.get("content-length")).toBe(String(TOTAL));
+  });
+
+  test("HEAD with sel makes no /files calls", async () => {
+    sessionState.current = validSession;
+    const spy = installDefaultFetch();
+    const { req, params } = makeReq();
+    const resp = await HEAD(req, { params });
+    expect(resp.status).toBe(200);
+    const urls = spy.mock.calls.map(([input]) => String(input));
+    expect(urls.filter((u) => u.includes("/files/"))).toEqual([]);
+  });
+
+  test("selects only the masked file", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    const { v } = selAll();
+    const resp = await GET(makeReq({ sel: "r1", v }).req, {
+      params: makeReq().params,
+    });
+    // single entry (1024) + trailer (1024) = 2048
+    expect(resp.headers.get("content-length")).toBe("2048");
+    const body = await readAll(resp.body);
+    expect(body.byteLength).toBe(2048);
+    expect(new TextDecoder().decode(body.subarray(0, F2.filePath.length))).toBe(
+      F2.filePath,
+    );
+    expect(body.subarray(512, 512 + 124)).toEqual(F2_HEADER);
+    expect(body.subarray(636, 656)).toEqual(F2_CONTENT);
+  });
+
+  test("aborts when a header is not 124 bytes", async () => {
+    sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const method = (init?.method || "GET").toUpperCase();
+      // A header with a data edit list is 76 + 8n bytes longer (216 for n=2).
+      if (url.endsWith("/files/f2/header"))
+        return Promise.resolve(new Response(new Uint8Array(216).fill(2)));
+      return Promise.resolve(defaultUpstream(url, method));
+    });
+    const { req, params } = makeReq();
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(200);
+
+    const reader = resp.body!.getReader();
+    let received = 0;
+    await expect(
+      (async () => {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) return;
+          received += value?.byteLength ?? 0;
+        }
+      })(),
+    ).rejects.toThrow();
+    expect(received).toBeLessThan(TRAILER_START);
+  });
+
+  test("ETag changes when size, filePath or mtime changes", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    const etag = async () =>
+      (await HEAD(makeReq().req, { params: makeReq().params })).headers.get(
+        "etag",
+      );
+    const base = await etag();
+
+    datasetState.files = [F1, { ...F2, size: 21 }];
+    expect(await etag()).not.toBe(base);
+
+    datasetState.files = [F1, { ...F2, filePath: "b/renamed.cram.c4gh" }];
+    expect(await etag()).not.toBe(base);
+
+    datasetState.files = [F1, F2];
+    datasetState.metadata = { ...datasetState.metadata, date: "2025-01-01" };
+    expect(await etag()).not.toBe(base);
+  });
+
+  test("long path gets a PAX block and Content-Length matches the body", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    datasetState.files = [{ ...F1, filePath: "d/".repeat(75) + "x.c4gh" }];
+    const resp = await GET(makeReq().req, { params: makeReq().params });
+    const body = await readAll(resp.body);
+    expect(body.byteLength).toBe(Number(resp.headers.get("content-length")));
+    // typeflag of the first block: "x" = PAX extended header
+    expect(String.fromCharCode(body[156])).toBe("x");
+  });
+
+  test("empty file has no content fetch", async () => {
+    sessionState.current = validSession;
+    const spy = installDefaultFetch();
+    datasetState.files = [{ ...F1, size: 0 }];
+    const resp = await GET(makeReq().req, { params: makeReq().params });
+    const body = await readAll(resp.body);
+    expect(body.byteLength).toBe(Number(resp.headers.get("content-length")));
+    const urls = spy.mock.calls.map(([input]) => String(input));
+    expect(urls.filter((u) => u.endsWith("/content"))).toEqual([]);
+  });
+
+  test("Range from F2's header fetches only F2's header", async () => {
+    sessionState.current = validSession;
+    const spy = installDefaultFetch();
+    const { req, params } = rangeReq(`bytes=${F2_HDR}-`);
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(206);
+    await readAll(resp.body);
+    const headers = spy.mock.calls
+      .map(([input]) => String(input))
+      .filter((u) => u.endsWith("/header"));
+    expect(headers).toEqual([`${sdaBaseUrl}/files/f2/header`]);
   });
 
   // new ETag behavior for resume support
@@ -684,14 +761,6 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     const resp = await GET(req, { params });
     expect(resp.headers.get("etag")).toMatch(/^".+"$/);
     expect(resp.headers.get("accept-ranges")).toBe("bytes");
-  });
-
-  test("ETag is stable across preflights for the same recipient + selection", async () => {
-    sessionState.current = validSession;
-    installDefaultFetch();
-    const r1 = await GET(makeReq().req, { params: makeReq().params });
-    const r2 = await GET(makeReq().req, { params: makeReq().params });
-    expect(r1.headers.get("etag")).toBe(r2.headers.get("etag"));
   });
 
   test("ETag changes when the recipient public key changes", async () => {
