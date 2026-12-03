@@ -243,7 +243,12 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     datasetState.filesError = null;
     datasetState.files = [F1, F2];
   });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(async () => {
+    // Tests that don't drain a body leave a stream running. Let it settle
+    // against this test's mocks, so it can't fetch through the next test's.
+    await new Promise((r) => setTimeout(r, 25));
+    vi.restoreAllMocks();
+  });
 
   // --- Auth / input validation (no upstream fetch happens) ---
 
@@ -628,17 +633,20 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
 
   test("returns headers while every /header request is still pending", async () => {
     sessionState.current = validSession;
-    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input instanceof Request ? input.url : input);
-      if (url.endsWith("/header")) return new Promise<Response>(() => {});
-      return Promise.resolve(
-        defaultUpstream(url, (init?.method || "GET").toUpperCase()),
-      );
+      if (url.endsWith("/header")) await released;
+      return defaultUpstream(url, (init?.method || "GET").toUpperCase());
     });
     const { req, params } = makeReq();
     const resp = await GET(req, { params });
     expect(resp.status).toBe(200);
     expect(resp.headers.get("content-length")).toBe(String(TOTAL));
+    // Let the headers through and drain, so no fetch outlives this test.
+    release();
+    expect((await readAll(resp.body)).byteLength).toBe(TOTAL);
   });
 
   test("HEAD with sel makes no /files calls", async () => {

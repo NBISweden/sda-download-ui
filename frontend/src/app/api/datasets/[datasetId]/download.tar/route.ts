@@ -261,19 +261,18 @@ async function handle(
     const endExclusive = end + 1;
 
     // Prefetch the headers this response will emit, in order, a few ahead.
-    const headerEntries = regions
-      .slice(idx)
-      .flatMap((r) =>
-        r.kind === "header" && r.start < endExclusive ? [r.entryIndex] : [],
-      );
+    // The scan stops at the window and at the end of the range.
     const prefetched: Promise<Uint8Array>[] = [];
-    let nextHeader = 0;
+    let scan = idx;
     const refill = () => {
       while (
         prefetched.length < HEADER_PREFETCH &&
-        nextHeader < headerEntries.length
+        scan < regions.length &&
+        regions[scan].start < endExclusive
       ) {
-        const p = fetchHeader(resolved[headerEntries[nextHeader++]].file);
+        const r = regions[scan++];
+        if (r.kind !== "header") continue;
+        const p = fetchHeader(resolved[r.entryIndex].file);
         p.catch(() => {}); // a failure surfaces when its entry is reached
         prefetched.push(p);
       }
