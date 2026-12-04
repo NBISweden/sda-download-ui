@@ -86,7 +86,13 @@ describe("datasets API functions", () => {
           },
         ],
       },
-      expectedUrl: `${sdaBaseUrl}/datasets/ds1/files`,
+      expectedUrl: `${sdaBaseUrl}/datasets/ds1/files?pageSize=1000`,
+    },
+    {
+      name: "fetchDatasetFiles passes the page token after the page size",
+      call: () => fetchDatasetFiles("my-token", "ds1", "tok"),
+      mockData: { files: [] },
+      expectedUrl: `${sdaBaseUrl}/datasets/ds1/files?pageSize=1000&pageToken=tok`,
     },
   ])("$name", async ({ call, mockData, expectedUrl }) => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse(mockData));
