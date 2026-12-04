@@ -3,7 +3,12 @@ import { GET, HEAD } from "./route";
 import { Readable } from "node:stream";
 import { NextRequest } from "next/server";
 import type { SessionData } from "@/app/lib/serverToken";
-import { MAX_TAR_SELECTION } from "@/app/lib/constants";
+import { MAX_SEL_LENGTH } from "@/app/lib/constants";
+import {
+  canonicalOrder,
+  encodeSelection,
+  fingerprint,
+} from "@/app/lib/tarSelection";
 
 const sdaBaseUrl = "http://test.local";
 
@@ -51,6 +56,8 @@ const datasetState: {
   filesError: null,
 };
 
+const BASE_METADATA = datasetState.metadata;
+
 vi.mock(import("@/app/actions/datasets"), async (importOriginal) => {
   const actual = await importOriginal();
   return {
@@ -88,15 +95,23 @@ const F2: MockFile = {
   downloadUrl: "",
 };
 
-const F1_HEADER = new Uint8Array([1, 2, 3, 4]);
+// Re-encrypted headers without an edit list are always 124 bytes.
+const F1_HEADER = new Uint8Array(124).fill(1);
 const F1_CONTENT = new Uint8Array(10).map((_, i) => 10 + i);
-const F2_HEADER = new Uint8Array([5, 6, 7, 8, 9]);
+const F2_HEADER = new Uint8Array(124).fill(2);
 const F2_CONTENT = new Uint8Array(20).map((_, i) => 50 + i);
 
 // Per file the layout is: ustar(512) + c4ghHeader + content + pad → 1024 each.
 // Two files + 1024-byte trailer = 3072.
 const TRAILER_START = 2048;
 const TOTAL = 3072;
+// Region offsets, derived from the fixtures above.
+const F1_HDR = 512;
+const F1_BODY = F1_HDR + F1_HEADER.length;
+const F1_END = F1_BODY + F1_CONTENT.length;
+const F2_HDR = 1536;
+const F2_BODY = F2_HDR + F2_HEADER.length;
+const F2_LAST = F2_BODY + F2_CONTENT.length - 1;
 
 async function readChunks(stream: ReadableStream<Uint8Array> | null) {
   if (!stream) return [];
@@ -136,16 +151,6 @@ function defaultUpstream(
       status: 200,
       headers: { "content-length": String(F2_HEADER.length) },
     });
-  if (url.endsWith("/files/f1/content") && method === "HEAD")
-    return new Response(null, {
-      status: 200,
-      headers: { "content-length": String(F1_CONTENT.length) },
-    });
-  if (url.endsWith("/files/f2/content") && method === "HEAD")
-    return new Response(null, {
-      status: 200,
-      headers: { "content-length": String(F2_CONTENT.length) },
-    });
   if (url.endsWith("/files/f1/content") && method === "GET")
     return rangeSlice(F1_CONTENT);
   if (url.endsWith("/files/f2/content") && method === "GET")
@@ -167,11 +172,31 @@ function installDefaultFetch() {
   });
 }
 
-function makeReq(opts: { fileIds?: string } = {}) {
-  const url = new URL("http://localhost/api/datasets/ds1/download.tar");
-  if (opts.fileIds !== undefined) url.searchParams.set("fileIds", opts.fileIds);
+// Selects every file in datasetState.files, as the client would.
+function selAll() {
+  const ordered = canonicalOrder(datasetState.files);
   return {
-    req: new NextRequest(url),
+    sel: encodeSelection(ordered, new Set(ordered.map((f) => f.fileId))) ?? "",
+    v: fingerprint(ordered),
+  };
+}
+
+function tarUrl(query: Record<string, string> = selAll()) {
+  const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+  for (const [k, val] of Object.entries(query)) url.searchParams.append(k, val);
+  return url;
+}
+
+function rangeReq(range: string, extra: Record<string, string> = {}) {
+  return {
+    req: new NextRequest(tarUrl(), { headers: { range, ...extra } }),
+    params: Promise.resolve({ datasetId: "ds1" }),
+  };
+}
+
+function makeReq(query?: Record<string, string>) {
+  return {
+    req: new NextRequest(tarUrl(query)),
     params: Promise.resolve({ datasetId: "ds1" }),
   };
 }
@@ -214,10 +239,16 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     vi.restoreAllMocks();
     sessionState.current = null;
     datasetState.metadataError = null;
+    datasetState.metadata = BASE_METADATA;
     datasetState.filesError = null;
     datasetState.files = [F1, F2];
   });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(async () => {
+    // Tests that don't drain a body leave a stream running. Let it settle
+    // against this test's mocks, so it can't fetch through the next test's.
+    await new Promise((r) => setTimeout(r, 25));
+    vi.restoreAllMocks();
+  });
 
   // --- Auth / input validation (no upstream fetch happens) ---
 
@@ -231,7 +262,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   });
 
   test("redirects to /userinfo when HEAD has no session", async () => {
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const resp = await HEAD(new NextRequest(url), {
       params: Promise.resolve({ datasetId: "ds1" }),
     });
@@ -247,62 +278,72 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     await expect(resp.json()).resolves.toMatchObject({ status: 400 });
   });
 
-  test("400 when fileIds query parameter is empty / whitespace-only", async () => {
+  test("400 for any fileIds parameter", async () => {
     sessionState.current = validSession;
-    const { req, params } = makeReq({ fileIds: " , ," });
-    const resp = await GET(req, { params });
+    for (const query of [{ fileIds: "f1" }, { ...selAll(), fileIds: "f1" }]) {
+      const resp = await GET(makeReq(query).req, { params: makeReq().params });
+      expect(resp.status).toBe(400);
+      await expect(resp.json()).resolves.toMatchObject({
+        error:
+          "This download link is outdated. Reload the page and select again.",
+      });
+    }
+  });
+
+  test("400 when sel is missing, malformed or longer than MAX_SEL_LENGTH", async () => {
+    sessionState.current = validSession;
+    const { v } = selAll();
+    const queries: Record<string, string>[] = [
+      { v },
+      { sel: "x1", v },
+      { sel: "r0-5", v },
+      { sel: "r" + "1".repeat(MAX_SEL_LENGTH), v },
+    ];
+    for (const query of queries) {
+      const resp = await GET(makeReq(query).req, { params: makeReq().params });
+      expect(resp.status).toBe(400);
+    }
+  });
+
+  test("400 when v is malformed", async () => {
+    sessionState.current = validSession;
+    for (const v of ["", "XYZ", "ABCDEF0123456789", "0".repeat(17)]) {
+      const resp = await GET(makeReq({ sel: "r0-1", v }).req, {
+        params: makeReq().params,
+      });
+      expect(resp.status).toBe(400);
+    }
+  });
+
+  test("400 when sel is given twice", async () => {
+    sessionState.current = validSession;
+    const url = tarUrl();
+    url.searchParams.append("sel", "r0");
+    const resp = await GET(new NextRequest(url), { params: makeReq().params });
     expect(resp.status).toBe(400);
   });
 
-  test("400 when fileIds exceeds the per-request maximum", async () => {
+  test("409 when v does not match", async () => {
     sessionState.current = validSession;
-    const ids = Array.from(
-      { length: MAX_TAR_SELECTION + 1 },
-      (_, i) => `f${i}`,
-    ).join(",");
-    const { req, params } = makeReq({ fileIds: ids });
-    const resp = await GET(req, { params });
-    expect(resp.status).toBe(400);
-  });
-
-  test("400 when the whole dataset exceeds the per-request maximum", async () => {
-    sessionState.current = validSession;
-    // No fileIds → archive every file. Make the dataset bigger than the cap.
-    datasetState.files = Array.from(
-      { length: MAX_TAR_SELECTION + 1 },
-      (_, i) => ({
-        fileId: `f${i}`,
-        filePath: `path/${i}.c4gh`,
-        size: 1,
-        decryptedSize: 1,
-        checksums: [],
-        downloadUrl: "",
-      }),
-    );
-    const { req, params } = makeReq();
-    const resp = await GET(req, { params });
-    expect(resp.status).toBe(400);
+    const { sel } = selAll();
+    const resp = await GET(makeReq({ sel, v: "0123456789abcdef" }).req, {
+      params: makeReq().params,
+    });
+    expect(resp.status).toBe(409);
     await expect(resp.json()).resolves.toMatchObject({
-      error: expect.stringContaining(`capped at ${MAX_TAR_SELECTION}`),
-      status: 400,
+      error:
+        "The dataset's file list has changed since the page was loaded. Reload the page and select again.",
     });
   });
 
-  test("400 when fileIds selection matches no files in dataset", async () => {
-    sessionState.current = validSession;
-    const { req, params } = makeReq({ fileIds: "does-not-exist" });
-    const resp = await GET(req, { params });
-    expect(resp.status).toBe(400);
-  });
-
-  test("400 when dataset has no files", async () => {
+  test("400 when the dataset has no files", async () => {
     sessionState.current = validSession;
     datasetState.files = [];
-    const { req, params } = makeReq();
-    const resp = await GET(req, { params });
+    const resp = await GET(makeReq({ sel: "r0", v: fingerprint([]) }).req, {
+      params: makeReq().params,
+    });
     expect(resp.status).toBe(400);
   });
-
   // --- Pre-stream upstream failures translate cleanly ---
 
   test("502 when dataset metadata fetch fails before streaming starts", async () => {
@@ -350,15 +391,15 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
 
     expect(body.byteLength).toBe(TOTAL);
 
-    // f1: ustar(0..512) | c4ghHeader(512..516) | content(516..526) | pad(526..1024)
-    expect(body.subarray(512, 516)).toEqual(F1_HEADER);
-    expect(body.subarray(516, 526)).toEqual(F1_CONTENT);
-    expect(body[526]).toBe(0);
+    // f1: ustar | c4ghHeader | content | pad to 1024
+    expect(body.subarray(F1_HDR, F1_BODY)).toEqual(F1_HEADER);
+    expect(body.subarray(F1_BODY, F1_END)).toEqual(F1_CONTENT);
+    expect(body[F1_END]).toBe(0);
     expect(body[1023]).toBe(0);
 
-    // f2: ustar(1024..1536) | c4ghHeader(1536..1541) | content(1541..1561) | pad(1561..2048)
-    expect(body.subarray(1536, 1541)).toEqual(F2_HEADER);
-    expect(body.subarray(1541, 1561)).toEqual(F2_CONTENT);
+    // f2: ustar | c4ghHeader | content | pad to 2048
+    expect(body.subarray(F2_HDR, F2_BODY)).toEqual(F2_HEADER);
+    expect(body.subarray(F2_BODY, F2_LAST + 1)).toEqual(F2_CONTENT);
 
     // trailer: 1024 zero bytes
     expect(body.subarray(TRAILER_START)).toEqual(new Uint8Array(1024));
@@ -410,8 +451,8 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     const body = await readAll(resp.body);
 
     // f1 ("a/...") must precede f2 ("b/...") in the emitted archive.
-    expect(body.subarray(512, 516)).toEqual(F1_HEADER);
-    expect(body.subarray(1536, 1541)).toEqual(F2_HEADER);
+    expect(body.subarray(F1_HDR, F1_BODY)).toEqual(F1_HEADER);
+    expect(body.subarray(F2_HDR, F2_BODY)).toEqual(F2_HEADER);
   });
 
   test("repeated invocations produce byte-identical archives", async () => {
@@ -424,20 +465,6 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
       (await GET(makeReq().req, { params: makeReq().params })).body,
     );
     expect(first).toEqual(second);
-  });
-
-  test("fileIds selection filters the archive to a single entry", async () => {
-    sessionState.current = validSession;
-    installDefaultFetch();
-    const { req, params } = makeReq({ fileIds: "f2" });
-    const resp = await GET(req, { params });
-    expect(resp.status).toBe(200);
-
-    const body = await readAll(resp.body);
-    // single entry (1024) + trailer (1024) = 2048
-    expect(body.byteLength).toBe(2048);
-    expect(body.subarray(512, 517)).toEqual(F2_HEADER);
-    expect(body.subarray(517, 537)).toEqual(F2_CONTENT);
   });
 
   // --- Outgoing request shape ---
@@ -491,94 +518,41 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     expect(body.byteLength).toBe(TOTAL);
   });
 
-  test("Content-Length adjusts to the selection", async () => {
-    sessionState.current = validSession;
-    installDefaultFetch();
-    const { req, params } = makeReq({ fileIds: "f2" });
-    const resp = await GET(req, { params });
-    // single entry (1024) + trailer (1024) = 2048
-    expect(resp.headers.get("content-length")).toBe("2048");
-  });
-
   // --- Preflight surfaces real upstream status, not a blanket 502 ----------
 
-  test("forwards the upstream status when /header GET fails during preflight", async () => {
+  test("aborts the stream when /header fails mid-stream", async () => {
     sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : (input as Request).url;
+      const url = String(input instanceof Request ? input.url : input);
       const method = (init?.method || "GET").toUpperCase();
-
-      if (url.endsWith("/files/f1/header") && method === "GET") {
-        return Promise.resolve(
-          new Response(
-            JSON.stringify({
-              title: "Forbidden",
-              status: 403,
-              detail: "No access to this file.",
-            }),
-            {
-              status: 403,
-              headers: { "content-type": "application/problem+json" },
-            },
-          ),
-        );
-      }
-      // everything else: default behaviour
+      if (url.endsWith("/files/f1/header"))
+        return Promise.resolve(new Response("forbidden", { status: 403 }));
       return Promise.resolve(defaultUpstream(url, method));
     });
-
     const { req, params } = makeReq();
     const resp = await GET(req, { params });
-    expect(resp.status).toBe(403);
-    await expect(resp.json()).resolves.toMatchObject({
-      error: "No access to this file.",
-      status: 403,
-    });
+    expect(resp.status).toBe(200);
+    await expect(readAll(resp.body)).rejects.toThrow();
   });
-
-  test("forwards the upstream status when /content HEAD fails during preflight", async () => {
+  test("aborts the stream when the /header fetch rejects", async () => {
     sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : (input as Request).url;
+      const url = String(input instanceof Request ? input.url : input);
       const method = (init?.method || "GET").toUpperCase();
-
-      if (url.endsWith("/files/f2/content") && method === "HEAD") {
-        return Promise.resolve(new Response("nope", { status: 500 }));
-      }
+      if (url.endsWith("/header"))
+        return Promise.reject(new Error("ECONNREFUSED"));
       return Promise.resolve(defaultUpstream(url, method));
     });
-
     const { req, params } = makeReq();
     const resp = await GET(req, { params });
-    expect(resp.status).toBe(500);
-    await expect(resp.json()).resolves.toMatchObject({ status: 500 });
+    expect(resp.status).toBe(200);
+    await expect(readAll(resp.body)).rejects.toThrow();
   });
-
-  test("502 when the preflight fetch itself rejects (network failure)", async () => {
-    sessionState.current = validSession;
-    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("ECONNREFUSED"));
-    const { req, params } = makeReq();
-    const resp = await GET(req, { params });
-    expect(resp.status).toBe(502);
-    await expect(resp.json()).resolves.toMatchObject({
-      error: expect.stringContaining("ECONNREFUSED"),
-      status: 502,
-    });
-  });
-
   // --- Mid-stream content shortfall is treated as a failure ----------------
 
-  test("aborts the stream when /content delivers fewer bytes than HEAD advertised", async () => {
+  test("aborts the stream when /content delivers fewer bytes than the listing size", async () => {
     sessionState.current = validSession;
     const consoleError = vi
       .spyOn(console, "error")
@@ -592,7 +566,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
             : (input as Request).url;
       const method = (init?.method || "GET").toUpperCase();
 
-      // /content HEAD claims F1_CONTENT.length, but the GET delivers half.
+      // The listing says F1_CONTENT.length, but the GET delivers half.
       if (url.endsWith("/files/f1/content") && method === "GET") {
         return Promise.resolve(
           new Response(F1_CONTENT.subarray(0, F1_CONTENT.length / 2), {
@@ -617,18 +591,18 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     );
   });
 
-  test("aborts preflight upstream fetches when the client disconnects", async () => {
+  test("aborts upstream fetches when the client disconnects mid-stream", async () => {
     sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
 
     const ac = new AbortController();
     const seenSignals: AbortSignal[] = [];
 
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
       if (init?.signal) seenSignals.push(init.signal);
-
       return new Promise<Response>((_, reject) => {
         const signal = init?.signal;
-        if (!signal) return; // never resolves; we want this to fail loudly if it ever happens
+        if (!signal) return; // never resolves; fails loudly if a fetch has no signal
         const onAbort = () => {
           const err = new Error("aborted") as Error & { name: string };
           err.name = "AbortError";
@@ -639,23 +613,234 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
       });
     });
 
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
-    const req = new NextRequest(url, { signal: ac.signal });
-    const params = Promise.resolve({ datasetId: "ds1" });
+    const req = new NextRequest(tarUrl(), { signal: ac.signal });
+    const resp = await GET(req, {
+      params: Promise.resolve({ datasetId: "ds1" }),
+    });
+    expect(resp.status).toBe(200);
 
-    const pending = GET(req, { params });
+    const reading = readAll(resp.body);
+    await vi.waitFor(() => expect(seenSignals.length).toBeGreaterThan(0));
     ac.abort();
+    await expect(reading).rejects.toThrow();
 
-    const resp = await pending;
-    expect(resp.status).toBe(400);
-
-    // At least one upstream fetch was made and every one of them
-    // received a signal that aborts when the client request aborts.
-    expect(seenSignals.length).toBeGreaterThan(0);
     for (const s of seenSignals) {
       expect(s).toBeInstanceOf(AbortSignal);
       expect(s.aborted).toBe(true);
     }
+  });
+  // --- Layout from the listing: no per-file calls before the response ---
+
+  test("returns headers while every /header request is still pending", async () => {
+    sessionState.current = validSession;
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith("/header")) await released;
+      return defaultUpstream(url, (init?.method || "GET").toUpperCase());
+    });
+    const { req, params } = makeReq();
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(200);
+    expect(resp.headers.get("content-length")).toBe(String(TOTAL));
+    // Let the headers through and drain, so no fetch outlives this test.
+    release();
+    expect((await readAll(resp.body)).byteLength).toBe(TOTAL);
+  });
+
+  test("HEAD with sel makes no /files calls", async () => {
+    sessionState.current = validSession;
+    const spy = installDefaultFetch();
+    const { req, params } = makeReq();
+    const resp = await HEAD(req, { params });
+    expect(resp.status).toBe(200);
+    const urls = spy.mock.calls.map(([input]) => String(input));
+    expect(urls.filter((u) => u.includes("/files/"))).toEqual([]);
+  });
+
+  test("selects only the masked file", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    const { v } = selAll();
+    const resp = await GET(makeReq({ sel: "r1", v }).req, {
+      params: makeReq().params,
+    });
+    // single entry (1024) + trailer (1024) = 2048
+    expect(resp.headers.get("content-length")).toBe("2048");
+    const body = await readAll(resp.body);
+    expect(body.byteLength).toBe(2048);
+    expect(new TextDecoder().decode(body.subarray(0, F2.filePath.length))).toBe(
+      F2.filePath,
+    );
+    expect(body.subarray(512, 512 + 124)).toEqual(F2_HEADER);
+    expect(body.subarray(636, 656)).toEqual(F2_CONTENT);
+  });
+
+  test("aborts when a header is not 124 bytes", async () => {
+    sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const method = (init?.method || "GET").toUpperCase();
+      // A header with a data edit list is 76 + 8n bytes longer (216 for n=2).
+      if (url.endsWith("/files/f2/header"))
+        return Promise.resolve(new Response(new Uint8Array(216).fill(2)));
+      return Promise.resolve(defaultUpstream(url, method));
+    });
+    const { req, params } = makeReq();
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(200);
+
+    const reader = resp.body!.getReader();
+    let received = 0;
+    await expect(
+      (async () => {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) return;
+          received += value?.byteLength ?? 0;
+        }
+      })(),
+    ).rejects.toThrow();
+    expect(received).toBeLessThan(TRAILER_START);
+  });
+
+  test("ETag changes when size, filePath or mtime changes", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    const etag = async () =>
+      (await HEAD(makeReq().req, { params: makeReq().params })).headers.get(
+        "etag",
+      );
+    const base = await etag();
+
+    datasetState.files = [F1, { ...F2, size: 21 }];
+    expect(await etag()).not.toBe(base);
+
+    datasetState.files = [F1, { ...F2, filePath: "b/renamed.cram.c4gh" }];
+    expect(await etag()).not.toBe(base);
+
+    datasetState.files = [F1, F2];
+    datasetState.metadata = { ...datasetState.metadata, date: "2025-01-01" };
+    expect(await etag()).not.toBe(base);
+  });
+
+  test("long path gets a PAX block and Content-Length matches the body", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    datasetState.files = [{ ...F1, filePath: "d/".repeat(75) + "x.c4gh" }];
+    const resp = await GET(makeReq().req, { params: makeReq().params });
+    const body = await readAll(resp.body);
+    expect(body.byteLength).toBe(Number(resp.headers.get("content-length")));
+    // typeflag of the first block: "x" = PAX extended header
+    expect(String.fromCharCode(body[156])).toBe("x");
+  });
+
+  test("empty file has no content fetch", async () => {
+    sessionState.current = validSession;
+    const spy = installDefaultFetch();
+    datasetState.files = [{ ...F1, size: 0 }];
+    const resp = await GET(makeReq().req, { params: makeReq().params });
+    const body = await readAll(resp.body);
+    expect(body.byteLength).toBe(Number(resp.headers.get("content-length")));
+    const urls = spy.mock.calls.map(([input]) => String(input));
+    expect(urls.filter((u) => u.endsWith("/content"))).toEqual([]);
+  });
+
+  test("Range from F2's header fetches only F2's header", async () => {
+    sessionState.current = validSession;
+    const spy = installDefaultFetch();
+    const { req, params } = rangeReq(`bytes=${F2_HDR}-`);
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(206);
+    await readAll(resp.body);
+    const headers = spy.mock.calls
+      .map(([input]) => String(input))
+      .filter((u) => u.endsWith("/header"));
+    expect(headers).toEqual([`${sdaBaseUrl}/files/f2/header`]);
+  });
+
+  // --- Header prefetch while streaming ---
+
+  function manyFiles(n: number): MockFile[] {
+    return Array.from({ length: n }, (_, i) => ({
+      fileId: `h${i}`,
+      filePath: `p/${String(i).padStart(2, "0")}.c4gh`,
+      size: 1,
+      decryptedSize: 1,
+      checksums: [],
+      downloadUrl: "",
+    }));
+  }
+
+  // /header for file h<i> answers 124 bytes of value i after a short delay.
+  function fetchManyFiles(onHeader?: (signal: AbortSignal) => void) {
+    let inFlight = 0;
+    const stats = { maxInFlight: 0, headers: 0 };
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const i = Number(/\/files\/h(\d+)\//.exec(url)?.[1]);
+      if (url.endsWith("/content"))
+        return Promise.resolve(new Response(new Uint8Array([i])));
+      stats.headers++;
+      if (onHeader) {
+        onHeader(init!.signal!);
+        return new Promise<Response>((_, reject) =>
+          init!.signal!.addEventListener("abort", () =>
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+          ),
+        );
+      }
+      stats.maxInFlight = Math.max(stats.maxInFlight, ++inFlight);
+      return new Promise<Response>((resolve) =>
+        setTimeout(() => {
+          inFlight--;
+          resolve(new Response(new Uint8Array(124).fill(i)));
+        }, 1),
+      );
+    });
+    return stats;
+  }
+
+  test("keeps at most HEADER_PREFETCH header requests in flight", async () => {
+    sessionState.current = validSession;
+    datasetState.files = manyFiles(40);
+    const stats = fetchManyFiles();
+    const resp = await GET(makeReq().req, { params: makeReq().params });
+    const body = await readAll(resp.body);
+
+    expect(stats.headers).toBe(40);
+    expect(stats.maxInFlight).toBeGreaterThan(1);
+    expect(stats.maxInFlight).toBeLessThanOrEqual(16);
+    // Entry i occupies 1024 bytes; its header follows its 512-byte ustar block.
+    for (let i = 0; i < 40; i++) {
+      const at = i * 1024 + 512;
+      expect(body.subarray(at, at + 124)).toEqual(new Uint8Array(124).fill(i));
+      expect(body[at + 124]).toBe(i);
+    }
+  });
+
+  test("aborts in-flight header fetches on client disconnect", async () => {
+    sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    datasetState.files = manyFiles(40);
+    const signals: AbortSignal[] = [];
+    fetchManyFiles((signal) => signals.push(signal));
+
+    const ac = new AbortController();
+    const req = new NextRequest(tarUrl(), { signal: ac.signal });
+    const resp = await GET(req, { params: makeReq().params });
+    const reader = resp.body!.getReader();
+    await reader.read(); // the first ustar block needs no header
+    await vi.waitFor(() => expect(signals.length).toBeGreaterThan(1));
+    ac.abort();
+    await expect(
+      (async () => {
+        for (;;) if ((await reader.read()).done) return;
+      })(),
+    ).rejects.toThrow();
+    for (const s of signals) expect(s.aborted).toBe(true);
   });
 
   // new ETag behavior for resume support
@@ -666,14 +851,6 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     const resp = await GET(req, { params });
     expect(resp.headers.get("etag")).toMatch(/^".+"$/);
     expect(resp.headers.get("accept-ranges")).toBe("bytes");
-  });
-
-  test("ETag is stable across preflights for the same recipient + selection", async () => {
-    sessionState.current = validSession;
-    installDefaultFetch();
-    const r1 = await GET(makeReq().req, { params: makeReq().params });
-    const r2 = await GET(makeReq().req, { params: makeReq().params });
-    expect(r1.headers.get("etag")).toBe(r2.headers.get("etag"));
   });
 
   test("ETag changes when the recipient public key changes", async () => {
@@ -692,7 +869,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("HEAD returns total size and tar headers, no body", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const resp = await HEAD(new NextRequest(url), {
       params: Promise.resolve({ datasetId: "ds1" }),
     });
@@ -707,9 +884,9 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range strictly inside f2 content returns 206 with translated bytes", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const start = 1541 + 5;
-    const end = 1541 + 9;
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const start = F2_BODY + 5;
+    const end = F2_BODY + 9;
+    const url = tarUrl();
     const req = new NextRequest(url, {
       headers: { range: `bytes=${start}-${end}` },
     });
@@ -726,7 +903,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range spanning f1 padding + f2 ustar header stitches static regions", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const req = new NextRequest(url, { headers: { range: "bytes=1021-1027" } });
     const resp = await GET(req, {
       params: Promise.resolve({ datasetId: "ds1" }),
@@ -741,7 +918,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Open-ended range starting in the trailer returns trailer zeros", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const req = new NextRequest(url, { headers: { range: "bytes=2048-" } });
     const resp = await GET(req, {
       params: Promise.resolve({ datasetId: "ds1" }),
@@ -753,7 +930,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range past end → 416 with Content-Range total", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const req = new NextRequest(url, {
       headers: { range: `bytes=${TOTAL + 10}-` },
     });
@@ -767,7 +944,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("If-Range mismatch → ignore Range, return 200 full archive", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const req = new NextRequest(url, {
       headers: { range: "bytes=1024-1123", "if-range": '"stale-tar-etag"' },
     });
@@ -783,8 +960,10 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range whose start lands inside entry 1's c4gh header → 200 full archive", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
-    const req = new NextRequest(url, { headers: { range: "bytes=513-700" } });
+    const url = tarUrl();
+    const req = new NextRequest(url, {
+      headers: { range: `bytes=${F1_HDR + 1}-700` },
+    });
     const resp = await GET(req, {
       params: Promise.resolve({ datasetId: "ds1" }),
     });
@@ -796,13 +975,17 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range starting at the first byte of content (just past a c4gh header) → 206", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
-    const req = new NextRequest(url, { headers: { range: "bytes=1541-1560" } });
+    const url = tarUrl();
+    const req = new NextRequest(url, {
+      headers: { range: `bytes=${F2_BODY}-${F2_LAST}` },
+    });
     const resp = await GET(req, {
       params: Promise.resolve({ datasetId: "ds1" }),
     });
     expect(resp.status).toBe(206);
-    expect(resp.headers.get("content-range")).toBe(`bytes 1541-1560/${TOTAL}`);
+    expect(resp.headers.get("content-range")).toBe(
+      `bytes ${F2_BODY}-${F2_LAST}/${TOTAL}`,
+    );
     expect(await readAll(resp.body)).toEqual(F2_CONTENT);
   });
 
@@ -833,8 +1016,8 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     // the first byte of the following region. The body covers two c4gh
     // header regions, each followed by a content region.
     const c4ghHeaders = [
-      { start: 512, end: 516, firstByteAfter: 516 }, // f1: 4 bytes header, then content
-      { start: 1536, end: 1541, firstByteAfter: 1541 }, // f2: 5 bytes header, then content
+      { start: F1_HDR, end: F1_BODY, firstByteAfter: F1_BODY },
+      { start: F2_HDR, end: F2_BODY, firstByteAfter: F2_BODY },
     ];
 
     for (const h of c4ghHeaders) {
@@ -849,14 +1032,6 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
 
   // Scenario where backend API misbehaves. But we can only defend against backend API
   // returning more bytes than asked for, not fewer.
-  function rangeReq(range: string, extra: Record<string, string> = {}) {
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
-    return {
-      req: new NextRequest(url, { headers: { range, ...extra } }),
-      params: Promise.resolve({ datasetId: "ds1" }),
-    };
-  }
-
   function fetchWithF2Content(respond: () => Response) {
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
       const url = String(input instanceof Request ? input.url : input);
@@ -875,7 +1050,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     fetchWithF2Content(
       () => new Response(new Uint8Array(F2_CONTENT), { status: 200 }),
     );
-    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const { req, params } = rangeReq(`bytes=${F2_BODY + 5}-${F2_BODY + 9}`);
     const resp = await GET(req, { params });
     expect(resp.status).toBe(206);
     await expect(readAll(resp.body)).rejects.toThrow();
@@ -892,7 +1067,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
           headers: { "content-range": "bytes 0-4/20" },
         }),
     );
-    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const { req, params } = rangeReq(`bytes=${F2_BODY + 5}-${F2_BODY + 9}`);
     const resp = await GET(req, { params });
     await expect(readAll(resp.body)).rejects.toThrow();
   });
@@ -907,7 +1082,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
           headers: { "content-range": "bytes 5-6/20" },
         }),
     );
-    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const { req, params } = rangeReq(`bytes=${F2_BODY + 5}-${F2_BODY + 9}`);
     const resp = await GET(req, { params });
     await expect(readAll(resp.body)).rejects.toThrow();
   });
@@ -922,7 +1097,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
           headers: { "content-range": "bytes 5-9/30" },
         }),
     );
-    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const { req, params } = rangeReq(`bytes=${F2_BODY + 5}-${F2_BODY + 9}`);
     const resp = await GET(req, { params });
     await expect(readAll(resp.body)).rejects.toThrow();
   });
@@ -941,7 +1116,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
           { status: 200 },
         ),
     );
-    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const { req, params } = rangeReq(`bytes=${F2_BODY + 5}-${F2_BODY + 9}`);
     const resp = await GET(req, { params });
     await expect(readAll(resp.body)).rejects.toThrow();
     expect(cancel).toHaveBeenCalled();
@@ -951,7 +1126,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     sessionState.current = validSession;
     installDefaultFetch();
     // Starts at F2's header but stops before its last byte.
-    const { req, params } = rangeReq("bytes=1536-1537");
+    const { req, params } = rangeReq(`bytes=${F2_HDR}-${F2_HDR + 1}`);
     const resp = await GET(req, { params });
     expect(resp.status).toBe(200);
     expect((await readAll(resp.body)).byteLength).toBe(TOTAL);
@@ -960,7 +1135,9 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("412 when If-Match is present but empty", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const { req, params } = rangeReq("bytes=1541-1560", { "if-match": "" });
+    const { req, params } = rangeReq(`bytes=${F2_BODY}-${F2_LAST}`, {
+      "if-match": "",
+    });
     const resp = await GET(req, { params });
     expect(resp.status).toBe(412);
   });
@@ -968,7 +1145,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("412 when If-Match does not match the ETag", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const { req, params } = rangeReq("bytes=1541-1560", {
+    const { req, params } = rangeReq(`bytes=${F2_BODY}-${F2_LAST}`, {
       "if-match": '"stale"',
     });
     const resp = await GET(req, { params });
@@ -981,7 +1158,9 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     installDefaultFetch();
     const first = await GET(makeReq().req, { params: makeReq().params });
     const etag = first.headers.get("etag")!;
-    const { req, params } = rangeReq("bytes=1541-1560", { "if-match": etag });
+    const { req, params } = rangeReq(`bytes=${F2_BODY}-${F2_LAST}`, {
+      "if-match": etag,
+    });
     const resp = await GET(req, { params });
     expect(resp.status).toBe(206);
     expect(await readAll(resp.body)).toEqual(F2_CONTENT);
@@ -990,14 +1169,15 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range starting exactly at a c4gh header start returns 206", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    // F2's c4gh header occupies 1536..1540, its content 1541..1560.
-    const { req, params } = rangeReq("bytes=1536-1560");
+    const { req, params } = rangeReq(`bytes=${F2_HDR}-${F2_LAST}`);
     const resp = await GET(req, { params });
     expect(resp.status).toBe(206);
-    expect(resp.headers.get("content-range")).toBe(`bytes 1536-1560/${TOTAL}`);
+    expect(resp.headers.get("content-range")).toBe(
+      `bytes ${F2_HDR}-${F2_LAST}/${TOTAL}`,
+    );
     const body = await readAll(resp.body);
-    expect(body.subarray(0, 5)).toEqual(F2_HEADER);
-    expect(body.subarray(5)).toEqual(F2_CONTENT);
+    expect(body.subarray(0, F2_HEADER.length)).toEqual(F2_HEADER);
+    expect(body.subarray(F2_HEADER.length)).toEqual(F2_CONTENT);
   });
 
   test("responses carry Cache-Control no-store, no-transform", async () => {
@@ -1058,9 +1238,9 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     });
 
     // Ask for a 5-byte slice strictly inside f2 content.
-    const start = 1541 + 5;
-    const end = 1541 + 9;
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const start = F2_BODY + 5;
+    const end = F2_BODY + 9;
+    const url = tarUrl();
     const req = new NextRequest(url, {
       headers: { range: `bytes=${start}-${end}` },
     });
@@ -1083,33 +1263,37 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("Range ending inside a c4gh header flushes pending at end-of-loop", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    // bytes=511-515: 1 byte from the tail of f1's ustar block + 4 bytes of
-    // f1's c4gh-header. The header bytes go into `pending` and the loop exits
-    // at pos=516 with no further region to coalesce with. The final
+    // 1 byte from the tail of f1's ustar block + all of f1's c4gh-header.
+    // The header bytes go into `pending` and the loop exits at F1_BODY with
+    // no further region to coalesce with. The final
     // `if (pending) yield pending;` is what delivers them.
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
-    const req = new NextRequest(url, { headers: { range: "bytes=511-515" } });
+    const url = tarUrl();
+    const req = new NextRequest(url, {
+      headers: { range: `bytes=511-${F1_BODY - 1}` },
+    });
     const resp = await GET(req, {
       params: Promise.resolve({ datasetId: "ds1" }),
     });
     expect(resp.status).toBe(206);
-    expect(resp.headers.get("content-length")).toBe("5");
-    expect(resp.headers.get("content-range")).toBe(`bytes 511-515/${TOTAL}`);
+    expect(resp.headers.get("content-length")).toBe(String(F1_BODY - 511));
+    expect(resp.headers.get("content-range")).toBe(
+      `bytes 511-${F1_BODY - 1}/${TOTAL}`,
+    );
 
     const body = await readAll(resp.body);
-    expect(body.byteLength).toBe(5);
+    expect(body.byteLength).toBe(F1_BODY - 511);
     // First byte: ustar tail (zero-padded field).
     expect(body[0]).toBe(0);
-    // Remaining 4 bytes: f1's c4gh-header verbatim.
+    // Remaining bytes: f1's c4gh-header verbatim.
     expect(body.subarray(1)).toEqual(F1_HEADER);
   });
 
   test("HEAD with Range returns 206 + Content-Range, no body", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
-    const start = 1541 + 5;
-    const end = 1541 + 9;
+    const url = tarUrl();
+    const start = F2_BODY + 5;
+    const end = F2_BODY + 9;
     const resp = await HEAD(
       new NextRequest(url, { headers: { range: `bytes=${start}-${end}` } }),
       { params: Promise.resolve({ datasetId: "ds1" }) },
@@ -1128,7 +1312,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
   test("HEAD with unsatisfiable Range returns 416", async () => {
     sessionState.current = validSession;
     installDefaultFetch();
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const resp = await HEAD(
       new NextRequest(url, { headers: { range: `bytes=${TOTAL + 10}-` } }),
       { params: Promise.resolve({ datasetId: "ds1" }) },
@@ -1147,9 +1331,9 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
 
     // Replay the same ETag value but as a weak validator.
     const weakEtag = `W/${strongEtag}`;
-    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    const url = tarUrl();
     const req = new NextRequest(url, {
-      headers: { range: "bytes=1541-1560", "if-range": weakEtag },
+      headers: { range: `bytes=${F2_BODY}-${F2_LAST}`, "if-range": weakEtag },
     });
     const resp = await GET(req, {
       params: Promise.resolve({ datasetId: "ds1" }),

@@ -12,8 +12,6 @@ import {
 } from "@/app/actions/datasets";
 import {
   errorResponse,
-  extractProblemDetail,
-  translateUpstreamError,
   buildContentDisposition,
   parseRange,
 } from "@/app/lib/backendProxy";
@@ -23,29 +21,36 @@ import {
   TAR_TRAILER_LEN,
   type PlannedEntry,
 } from "@/app/lib/tar";
-import { MAX_TAR_SELECTION } from "@/app/lib/constants";
+import {
+  C4GH_HEADER_LEN,
+  HEADER_PREFETCH,
+  MAX_SEL_LENGTH,
+} from "@/app/lib/constants";
+import {
+  canonicalOrder,
+  decodeSelection,
+  fingerprint,
+} from "@/app/lib/tarSelection";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const HEADER_FETCH_CONCURRENCY = 32;
 const TRAILER = new Uint8Array(TAR_TRAILER_LEN);
 const ZEROS_512 = new Uint8Array(TAR_BLOCK_SIZE);
 
 // Bump if the encoded byte layout for the same inputs would change.
 // Invalidates all clients' If-Range validators.
-// v1.1: responses are no longer gzip-able, so v1 prefixes may be in another encoding.
-const TAR_LAYOUT_VERSION = "sda-tar-v1.1";
+// v2: laid out from the listing with a fixed C4GH_HEADER_LEN (#124).
+const TAR_LAYOUT_VERSION = "sda-tar-v2";
+
+const BAD_SELECTION = "Invalid file selection in the download link.";
 
 type ResolvedEntry = {
   file: DatasetFile;
-  headerBytes: Uint8Array;
-  contentLen: number;
-  contentEtag: string;
   plan: PlannedEntry;
 };
 
-type StaticTag = "pax" | "ustar" | "c4gh-header" | "padding" | "trailer";
+type StaticTag = "pax" | "ustar" | "padding" | "trailer";
 
 type Region =
   | {
@@ -55,6 +60,8 @@ type Region =
       start: number;
       len: number;
     }
+  // The c4gh header is fetched while streaming: its bytes differ per request.
+  | { kind: "header"; entryIndex: number; start: number; len: number }
   | { kind: "content"; entryIndex: number; start: number; len: number };
 
 export async function GET(
@@ -92,24 +99,22 @@ async function handle(
     );
   }
 
-  const fileIdsParam = request.nextUrl.searchParams.get("fileIds");
-  // The selectedFileIds == null case is left here to wire a full dataset download later.
-  let selectedFileIds: Set<string> | null = null;
-  if (fileIdsParam !== null) {
-    const ids = fileIdsParam
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
-    if (ids.length === 0) {
-      return errorResponse(400, "fileIds query parameter is empty.");
-    }
-    if (ids.length > MAX_TAR_SELECTION) {
-      return errorResponse(
-        400,
-        `Too many fileIds; maximum is ${MAX_TAR_SELECTION}.`,
-      );
-    }
-    selectedFileIds = new Set(ids);
+  const query = request.nextUrl.searchParams;
+  if (query.has("fileIds")) {
+    return errorResponse(
+      400,
+      "This download link is outdated. Reload the page and select again.",
+    );
+  }
+  const sels = query.getAll("sel");
+  const vs = query.getAll("v");
+  if (
+    sels.length !== 1 ||
+    vs.length !== 1 ||
+    sels[0].length > MAX_SEL_LENGTH ||
+    !/^[0-9a-f]{16}$/.test(vs[0])
+  ) {
+    return errorResponse(400, BAD_SELECTION);
   }
 
   const { sdaBaseUrl } = await getConfig();
@@ -129,35 +134,17 @@ async function handle(
     return errorResponse(502, `Could not reach the download backend: ${msg}`);
   }
 
-  // We need a deterministic order for the files to ensure a stable TAR layout and ETag (for resuming),
-  // here we chose to sort by filePath but any deterministic order should work work.
-  const files = (
-    selectedFileIds
-      ? allFiles.filter((f) => selectedFileIds!.has(f.fileId))
-      : allFiles
-  ) // The selectedFileIds == null case is left here to wire a full dataset download later.
-    .sort((a, b) =>
-      a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : 0,
-    );
-
-  if (files.length === 0) {
+  // `sel` holds positions in this order; `v` proves the client saw the same list.
+  const ordered = canonicalOrder(allFiles);
+  if (fingerprint(ordered) !== vs[0]) {
     return errorResponse(
-      400,
-      selectedFileIds
-        ? "No files match the requested fileIds."
-        : "Dataset has no files to download.",
+      409,
+      "The dataset's file list has changed since the page was loaded. Reload the page and select again.",
     );
   }
-
-  // Guard the whole-dataset path. The selection path is already capped by
-  // the fileIds check above; this catches a request with no fileIds against
-  // a dataset that happens to have more files than we can handle in one go.
-  if (files.length > MAX_TAR_SELECTION) {
-    return errorResponse(
-      400,
-      `Dataset has ${files.length} files; per-request TAR is capped at ${MAX_TAR_SELECTION}. Select a subset of files instead.`,
-    );
-  }
+  const indices = decodeSelection(sels[0], ordered.length);
+  if (!indices) return errorResponse(400, BAD_SELECTION);
+  const files = indices.map((i) => ordered[i]);
 
   // needed for TAR header "mtime" field; using dataset creation date
   const datasetEpoch = new Date(dataset.date).getTime();
@@ -166,34 +153,20 @@ async function handle(
       ? Math.floor(datasetEpoch / 1000)
       : 0;
 
-  // Preparation before opening the stream. GET each header (small) + HEAD each /content
-  // with bounded concurrency. This gives us per-entry headerBytes (reused later) and the
-  // total TAR length so we can advertise Content-Length to the browser.
-  let resolved: ResolvedEntry[];
-  try {
-    resolved = await probeAll({
-      files,
-      token,
-      publicKey,
-      sdaBaseUrl,
-      mtime,
-      signal,
-    });
-  } catch (e) {
-    if (e instanceof Response) return e;
-
-    if (signal.aborted) {
-      return new Response(null, { status: 400 });
-    }
-
-    const msg = e instanceof Error ? e.message : "Unknown error occurred";
-    return errorResponse(502, `Could not reach the download backend: ${msg}`);
-  }
+  // The whole layout comes from the listing: no per-file call before the response.
+  const resolved: ResolvedEntry[] = files.map((file) => ({
+    file,
+    plan: planEntry(file.filePath, C4GH_HEADER_LEN + file.size, mtime),
+  }));
 
   const totalLen =
     resolved.reduce((sum, r) => sum + r.plan.entryLen, 0) + TAR_TRAILER_LEN;
   const regions = buildRegions(resolved, totalLen);
-  const etag = computeTarEtag(resolved, sessionData.publicKey.pemChecksum);
+  const etag = computeTarEtag(
+    resolved,
+    sessionData.publicKey.pemChecksum,
+    mtime,
+  );
 
   // Firefox resumes with If-Match, not If-Range: a changed archive must fail, not splice.
   const ifMatch = request.headers.get("if-match");
@@ -254,10 +227,56 @@ async function handle(
     });
   }
 
+  // A header of another length (a data edit list) would break the planned layout.
+  async function fetchHeader(file: DatasetFile): Promise<Uint8Array> {
+    const resp = await fetch(
+      `${sdaBaseUrl}/files/${encodeURIComponent(file.fileId)}/header`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "X-C4GH-Public-Key": publicKey,
+        },
+        cache: "no-store",
+        signal,
+      },
+    );
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(
+        `Failed to GET header for ${file.fileId}: ${resp.status}`,
+      );
+    }
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    if (bytes.byteLength !== C4GH_HEADER_LEN) {
+      throw new Error(
+        `${file.fileId} has a data edit list; not supported in TAR yet`,
+      );
+    }
+    return bytes;
+  }
+
   async function* emitTar(): AsyncGenerator<Buffer> {
     let pos = start;
     let idx = findRegionIndex(regions, pos);
     const endExclusive = end + 1;
+
+    // Prefetch the headers this response will emit, in order, a few ahead.
+    // The scan stops at the window and at the end of the range.
+    const prefetched: Promise<Uint8Array>[] = [];
+    let scan = idx;
+    const refill = () => {
+      while (
+        prefetched.length < HEADER_PREFETCH &&
+        scan < regions.length &&
+        regions[scan].start < endExclusive
+      ) {
+        const r = regions[scan++];
+        if (r.kind !== "header") continue;
+        const p = fetchHeader(resolved[r.entryIndex].file);
+        p.catch(() => {}); // a failure surfaces when its entry is reached
+        prefetched.push(p);
+      }
+    };
 
     // Only emit chunks that do not terminate at a c4gh-header boundary.
     // When we'd yield a c4gh header region, we hold it back and concatenate
@@ -271,23 +290,34 @@ async function handle(
       const within = pos - r.start;
       const want = Math.min(r.len - within, endExclusive - pos);
 
+      if (r.kind === "header") {
+        refill();
+        const bytes = await prefetched.shift()!;
+        refill();
+        const view = bytes.subarray(within, within + want);
+        const slice = Buffer.from(
+          view.buffer,
+          view.byteOffset,
+          view.byteLength,
+        );
+        pendingHeader = pendingHeader
+          ? Buffer.concat([pendingHeader, slice])
+          : slice;
+        pos += want;
+        idx++;
+        continue;
+      }
+
       if (r.kind === "static") {
-        // Use the c4gh header bytes (or pax/ustar/padding/trailer) we already
-        // have from the preparatory phase. Slice for partial regions.
+        // pax/ustar/padding/trailer are planned up front. Slice for partial regions.
         const view = r.bytes.subarray(within, within + want);
         const slice = Buffer.from(
           view.buffer,
           view.byteOffset,
           view.byteLength,
         );
-        if (r.tag === "c4gh-header") {
-          pendingHeader = pendingHeader
-            ? Buffer.concat([pendingHeader, slice])
-            : slice;
-        } else {
-          yield pendingHeader ? Buffer.concat([pendingHeader, slice]) : slice;
-          pendingHeader = null;
-        }
+        yield pendingHeader ? Buffer.concat([pendingHeader, slice]) : slice;
+        pendingHeader = null;
         pos += want;
         idx++;
         continue;
@@ -394,107 +424,20 @@ async function handle(
   });
 }
 
-// Run probeOne() over every file with bounded concurrency, preserving the
-// input order in the returned array.
-async function probeAll(opts: {
-  files: DatasetFile[];
-  token: string;
-  publicKey: string;
-  sdaBaseUrl: string;
-  mtime: number;
-  signal: AbortSignal;
-}): Promise<ResolvedEntry[]> {
-  const { files, token, publicKey, sdaBaseUrl, mtime, signal } = opts;
-  const out: ResolvedEntry[] = new Array(files.length);
-  let next = 0;
-  const workerCount = Math.min(HEADER_FETCH_CONCURRENCY, files.length);
-
-  const workers = Array.from({ length: workerCount }, async () => {
-    for (;;) {
-      const i = next++;
-      if (i >= files.length) return;
-      out[i] = await probeOne(
-        files[i],
-        token,
-        publicKey,
-        sdaBaseUrl,
-        mtime,
-        signal,
-      );
-    }
-  });
-  await Promise.all(workers);
-  return out;
-}
-
-// Per file preparation before streaming: GET its re-encrypted Crypt4GH header and HEAD
-// its content. Combine the two into a ResolvedEntry that fully describes the file's TAR entry.
-async function probeOne(
-  file: DatasetFile,
-  token: string,
-  publicKey: string,
-  sdaBaseUrl: string,
+// ETag bound to everything the layout depends on: encoder version, recipient key,
+// mtime, header length, and per-entry id + size + path. c4gh header bytes are
+// excluded: they differ per request, so ranges may never split a header.
+function computeTarEtag(
+  entries: ResolvedEntry[],
+  pemChecksum: string,
   mtime: number,
-  signal: AbortSignal,
-): Promise<ResolvedEntry> {
-  const headerUrl = `${sdaBaseUrl}/files/${encodeURIComponent(file.fileId)}/header`;
-  const contentUrl = `${sdaBaseUrl}/files/${encodeURIComponent(file.fileId)}/content`;
-
-  const [headerResp, contentHead] = await Promise.all([
-    fetch(headerUrl, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "X-C4GH-Public-Key": publicKey,
-      },
-      cache: "no-store",
-      signal,
-    }),
-    fetch(contentUrl, {
-      method: "HEAD",
-      headers: { Authorization: `Bearer ${token}` },
-      cache: "no-store",
-      signal,
-    }),
-  ]);
-
-  if (!headerResp.ok) {
-    throw translateUpstreamError(
-      headerResp,
-      await extractProblemDetail(headerResp),
-    );
-  }
-  if (!contentHead.ok) {
-    throw translateUpstreamError(
-      contentHead,
-      await extractProblemDetail(contentHead),
-    );
-  }
-
-  const headerBytes = new Uint8Array(await headerResp.arrayBuffer());
-  const contentLen = parseInt(
-    contentHead.headers.get("content-length") || "0",
-    10,
-  );
-  // The /content ETag is recipient-independent and stable per backend api specification.
-  const contentEtag = contentHead.headers.get("etag") || `"${file.fileId}"`;
-  const plan = planEntry(
-    file.filePath,
-    headerBytes.byteLength + contentLen,
-    mtime,
-  );
-
-  return { file, headerBytes, contentLen, contentEtag, plan };
-}
-
-// ETag bound to encoder version, recipient key, and per-entry id + upstream content ETag
-// + path. We deliberately exclude c4gh header bytes since we disallow mid-header resumes
-// since these headers are unstable per spec.
-function computeTarEtag(entries: ResolvedEntry[], pemChecksum: string): string {
+): string {
   const h = crypto.createHash("sha256");
-  h.update(`${TAR_LAYOUT_VERSION}\n`);
-  h.update(`${pemChecksum}\n`);
+  h.update(
+    `${TAR_LAYOUT_VERSION}\n${pemChecksum}\n${mtime}\n${C4GH_HEADER_LEN}\n`,
+  );
   for (const e of entries) {
-    h.update(`${e.file.fileId}\t${e.contentEtag}\t${e.file.filePath}\n`);
+    h.update(`${e.file.fileId}\t${e.file.size}\t${e.file.filePath}\n`);
   }
   return `"${h.digest("hex").slice(0, 32)}"`;
 }
@@ -525,24 +468,21 @@ function buildRegions(entries: ResolvedEntry[], totalLen: number): Region[] {
       len: TAR_BLOCK_SIZE,
     });
     cursor += TAR_BLOCK_SIZE;
-    if (e.headerBytes.length > 0) {
-      regions.push({
-        kind: "static",
-        tag: "c4gh-header",
-        bytes: e.headerBytes,
-        start: cursor,
-        len: e.headerBytes.length,
-      });
-      cursor += e.headerBytes.length;
-    }
-    if (e.contentLen > 0) {
+    regions.push({
+      kind: "header",
+      entryIndex: i,
+      start: cursor,
+      len: C4GH_HEADER_LEN,
+    });
+    cursor += C4GH_HEADER_LEN;
+    if (e.file.size > 0) {
       regions.push({
         kind: "content",
         entryIndex: i,
         start: cursor,
-        len: e.contentLen,
+        len: e.file.size,
       });
-      cursor += e.contentLen;
+      cursor += e.file.size;
     }
     if (e.plan.paddingLen > 0) {
       // Pad the entry to a 512-byte boundary so the next entry's header
@@ -593,8 +533,7 @@ function cutsC4ghHeader(
   start: number,
   end: number,
 ): boolean {
-  const isHeader = (r: Region) =>
-    r.kind === "static" && r.tag === "c4gh-header";
+  const isHeader = (r: Region) => r.kind === "header";
   const s = regions[findRegionIndex(regions, start)];
   const e = regions[findRegionIndex(regions, end)];
   return (
