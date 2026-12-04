@@ -311,21 +311,21 @@ The TAR route's sweet spot: from a few hundred to tens of thousands of files, on
 
 ## 8. UI integration
 
-Both entry points are plain `<a download>` anchors — no client-side download machinery.
+The TAR entry point is "Download selected as TAR" in the file list's *Download options* menu. It appears when the browser does not offer the File System Access directory picker (`window.showDirectoryPicker`), as in Firefox and Safari. Where the picker exists, the menu offers "Download selected files to folder" instead. The item is a plain `<a download>` click, with no client-side download machinery.
 
 ```mermaid
 flowchart LR
-    subgraph DatasetDetails
-        BD["Download dataset"]
-    end
     subgraph DatasetFiles
-        BS["Download selected as TAR"]
+        SEL["Select visible files<br/>Select all N matching files"]
+        BS["Download options:<br/>Download selected as TAR"]
     end
-    BD --> URL1["/api/datasets/&#123;id&#125;/download.tar"]
-    BS --> URL2["/api/datasets/&#123;id&#125;/download.tar?fileIds=…"]
+    SEL --> BS
+    BS --> URL["/api/datasets/&#123;id&#125;/download.tar?sel=…&v=…"]
 ```
 
-Both buttons disabled with explanatory `title` when no public key is configured. Selection button disabled when 0 or >1000 selected.
+The client sorts the listing it already has into canonical order, encodes the selection and fingerprints the list (`buildTarDownloadUrl` in `lib/tarSelection.ts`). It does this only when the TAR item can be used and something is selected.
+
+"Select all N matching files" adds every search match, across pages, to the current selection; files selected earlier stay selected. The TAR item is disabled when no public key is configured, when nothing is selected, or when the URL would be longer than 8,000 characters. That takes a very scattered selection in a dataset of more than about 47,000 files: up to that size, even a bitmap over every file fits.
 
 Docs/tooltips should mention browser pause/resume, `curl -C -` for power users, and the `sda-cli` path for huge unattended transfers.
 
