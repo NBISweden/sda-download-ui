@@ -1,5 +1,6 @@
 import { describe, expect, test, vi, beforeEach, afterEach } from "vitest";
 import { GET, HEAD } from "./route";
+import { Readable } from "node:stream";
 import { NextRequest } from "next/server";
 import type { SessionData } from "@/app/lib/serverToken";
 import { MAX_TAR_SELECTION } from "@/app/lib/constants";
@@ -122,6 +123,7 @@ function defaultUpstream(
     const e = parseInt(m[2], 10);
     return new Response(new Uint8Array(buf.subarray(s, e + 1)), {
       status: 206,
+      headers: { "content-range": `bytes ${s}-${e}/${buf.length}` },
     });
   }
   if (url.endsWith("/files/f1/header") && method === "GET")
@@ -333,7 +335,7 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     const resp = await GET(req, { params });
     expect(resp.status).toBe(200);
     expect(resp.headers.get("content-type")).toBe("application/x-tar");
-    expect(resp.headers.get("cache-control")).toBe("no-store");
+    expect(resp.headers.get("cache-control")).toBe("no-store, no-transform");
     expect(resp.headers.get("content-disposition")).toContain(
       'filename="ds1.tar"',
     );
@@ -847,6 +849,178 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
 
   // Scenario where backend API misbehaves. But we can only defend against backend API
   // returning more bytes than asked for, not fewer.
+  function rangeReq(range: string, extra: Record<string, string> = {}) {
+    const url = new URL("http://localhost/api/datasets/ds1/download.tar");
+    return {
+      req: new NextRequest(url, { headers: { range, ...extra } }),
+      params: Promise.resolve({ datasetId: "ds1" }),
+    };
+  }
+
+  function fetchWithF2Content(respond: () => Response) {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const method = (init?.method || "GET").toUpperCase();
+      const range = new Headers(init?.headers).get("range");
+      if (url.endsWith("/files/f2/content") && method === "GET" && range)
+        return Promise.resolve(respond());
+      return Promise.resolve(defaultUpstream(url, method, range));
+    });
+  }
+
+  test("aborts when a ranged upstream request returns 200", async () => {
+    sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    // Upstream ignores Range and sends the whole file from byte 0.
+    fetchWithF2Content(
+      () => new Response(new Uint8Array(F2_CONTENT), { status: 200 }),
+    );
+    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(206);
+    await expect(readAll(resp.body)).rejects.toThrow();
+  });
+
+  test("aborts when Content-Range does not match the request", async () => {
+    sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    // Upstream answers 206 but for a different start offset.
+    fetchWithF2Content(
+      () =>
+        new Response(new Uint8Array(F2_CONTENT.subarray(0, 5)), {
+          status: 206,
+          headers: { "content-range": "bytes 0-4/20" },
+        }),
+    );
+    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const resp = await GET(req, { params });
+    await expect(readAll(resp.body)).rejects.toThrow();
+  });
+
+  test("aborts when Content-Range does not cover the requested end", async () => {
+    sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fetchWithF2Content(
+      () =>
+        new Response(new Uint8Array(F2_CONTENT.subarray(5, 10)), {
+          status: 206,
+          headers: { "content-range": "bytes 5-6/20" },
+        }),
+    );
+    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const resp = await GET(req, { params });
+    await expect(readAll(resp.body)).rejects.toThrow();
+  });
+
+  test("aborts when the Content-Range total differs from the file size", async () => {
+    sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fetchWithF2Content(
+      () =>
+        new Response(new Uint8Array(F2_CONTENT.subarray(5, 10)), {
+          status: 206,
+          headers: { "content-range": "bytes 5-9/30" },
+        }),
+    );
+    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const resp = await GET(req, { params });
+    await expect(readAll(resp.body)).rejects.toThrow();
+  });
+
+  test("cancels the upstream body when the range is rejected", async () => {
+    sessionState.current = validSession;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const cancel = vi.fn();
+    fetchWithF2Content(
+      () =>
+        new Response(
+          new ReadableStream({
+            pull: (c) => c.enqueue(new Uint8Array(F2_CONTENT)),
+            cancel,
+          }),
+          { status: 200 },
+        ),
+    );
+    const { req, params } = rangeReq(`bytes=${1541 + 5}-${1541 + 9}`);
+    const resp = await GET(req, { params });
+    await expect(readAll(resp.body)).rejects.toThrow();
+    expect(cancel).toHaveBeenCalled();
+  });
+
+  test("Range ending inside a c4gh header → 200 full archive", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    // Starts at F2's header but stops before its last byte.
+    const { req, params } = rangeReq("bytes=1536-1537");
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(200);
+    expect((await readAll(resp.body)).byteLength).toBe(TOTAL);
+  });
+
+  test("412 when If-Match is present but empty", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    const { req, params } = rangeReq("bytes=1541-1560", { "if-match": "" });
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(412);
+  });
+
+  test("412 when If-Match does not match the ETag", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    const { req, params } = rangeReq("bytes=1541-1560", {
+      "if-match": '"stale"',
+    });
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(412);
+    expect(resp.body).toBeNull();
+  });
+
+  test("If-Match equal to the ETag honours the Range", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    const first = await GET(makeReq().req, { params: makeReq().params });
+    const etag = first.headers.get("etag")!;
+    const { req, params } = rangeReq("bytes=1541-1560", { "if-match": etag });
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(206);
+    expect(await readAll(resp.body)).toEqual(F2_CONTENT);
+  });
+
+  test("Range starting exactly at a c4gh header start returns 206", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    // F2's c4gh header occupies 1536..1540, its content 1541..1560.
+    const { req, params } = rangeReq("bytes=1536-1560");
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(206);
+    expect(resp.headers.get("content-range")).toBe(`bytes 1536-1560/${TOTAL}`);
+    const body = await readAll(resp.body);
+    expect(body.subarray(0, 5)).toEqual(F2_HEADER);
+    expect(body.subarray(5)).toEqual(F2_CONTENT);
+  });
+
+  test("responses carry Cache-Control no-store, no-transform", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    const get = await GET(makeReq().req, { params: makeReq().params });
+    const head = await HEAD(makeReq().req, { params: makeReq().params });
+    expect(get.headers.get("cache-control")).toBe("no-store, no-transform");
+    expect(head.headers.get("cache-control")).toBe("no-store, no-transform");
+  });
+
+  test("stream read-ahead is bounded", async () => {
+    sessionState.current = validSession;
+    installDefaultFetch();
+    const from = vi.spyOn(Readable, "from");
+    const resp = await GET(makeReq().req, { params: makeReq().params });
+    await readAll(resp.body);
+    expect(from).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ objectMode: true, highWaterMark: 16 }),
+    );
+  });
+
   test("clamps upstream content when upstream returns more bytes than asked for", async () => {
     sessionState.current = validSession;
 
