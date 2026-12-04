@@ -152,6 +152,15 @@ export default function DatasetFiles({
     });
   };
 
+  // Pages show at most 120 files; this selects every search match at once.
+  const selectAllMatching = () => {
+    setSelectedFileIds((previousSelectedIds) => {
+      const nextSelectedIds = new Set(previousSelectedIds);
+      filteredFiles.forEach((file) => nextSelectedIds.add(file.fileId));
+      return nextSelectedIds;
+    });
+  };
+
   const allCurrentPageFilesSelected =
     currentFiles.length > 0 &&
     currentFiles.every((file) => selectedFileIds.has(file.fileId));
@@ -207,7 +216,7 @@ export default function DatasetFiles({
       </div>
 
       <div className="d-flex flex-column flex-md-row justify-content-start align-items-start align-items-md-center mb-3 gap-3">
-        <div className="d-flex gap-2">
+        <div className="d-flex flex-wrap gap-2">
           <button
             type="button"
             className="btn btn-outline-primary selection-button"
@@ -218,6 +227,15 @@ export default function DatasetFiles({
               ? "Clear selection"
               : "Select visible files"}
           </button>
+          {filteredFiles.length > currentFiles.length && (
+            <button
+              type="button"
+              className="btn btn-outline-primary selection-button"
+              onClick={selectAllMatching}
+            >
+              Select all {filteredFiles.length} matching files
+            </button>
+          )}
         </div>
         <div className="selection-info">
           <strong>{selectedFileIds.size}</strong>{" "}

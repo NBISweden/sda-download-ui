@@ -4,7 +4,12 @@ import { useMemo, useState } from "react";
 import type { DatasetFile } from "@/app/actions/datasets";
 import DropdownButton from "@/app/components/DropdownButton";
 import { NoticeModal } from "./NoticeModal";
-import { MAX_TAR_SELECTION } from "@/app/lib/constants";
+import { MAX_SEL_LENGTH } from "@/app/lib/constants";
+import {
+  buildTarDownloadUrl,
+  canonicalOrder,
+  fingerprint,
+} from "@/app/lib/tarSelection";
 import {
   canExportChecksums,
   createChecksumFileContent,
@@ -40,7 +45,29 @@ export function DownloadOptionsMenu({
     "currentDownload" in fsaDownload ? fsaDownload.currentDownload : null;
 
   const selectedCount = selectedFiles.length;
-  const tooManyForTar = selectedCount > MAX_TAR_SELECTION;
+
+  // The TAR URL carries a mask over the canonical file order, not file IDs (#124).
+  // Sorting and fingerprinting a large dataset is costly: only do it when the
+  // TAR item can be used, and keep it while the selection stays non-empty.
+  const tarRelevant =
+    !supportsFileSystemAccess && canDownload && selectedCount > 0;
+  const listing = useMemo(() => {
+    if (!tarRelevant) return null;
+    const ordered = canonicalOrder(files);
+    return { ordered, v: fingerprint(ordered) };
+  }, [files, tarRelevant]);
+  const tarUrl = useMemo(
+    () =>
+      listing &&
+      buildTarDownloadUrl(
+        datasetId,
+        listing.ordered,
+        selectedFileIds,
+        listing.v,
+      ),
+    [datasetId, listing, selectedFileIds],
+  );
+  const tarUrlTooLong = tarUrl !== null && tarUrl.length > MAX_SEL_LENGTH;
 
   const downloadItem = supportsFileSystemAccess
     ? {
@@ -56,12 +83,12 @@ export function DownloadOptionsMenu({
       }
     : {
         label: "Download selected as TAR",
-        onClick: () => startTarDownload(datasetId, selectedFileIds),
-        disabled: !canDownload || selectedCount === 0 || tooManyForTar,
+        onClick: () => tarUrl && startTarDownload(tarUrl),
+        disabled: !canDownload || tarUrl === null || tarUrlTooLong,
         disabledReason: !canDownload
           ? MISSING_KEY_REASON
-          : tooManyForTar
-            ? `Selection exceeds the ${MAX_TAR_SELECTION}-file cap.`
+          : tarUrlTooLong
+            ? "Selection too scattered for a dataset this large: select fewer, contiguous ranges or a folder."
             : undefined,
       };
 
@@ -79,11 +106,9 @@ export function DownloadOptionsMenu({
     }
   }
 
-  function startTarDownload(datasetId: string, selectedFileIds: Set<string>) {
+  function startTarDownload(href: string) {
     const link = document.createElement("a");
-    link.href =
-      `/api/datasets/${encodeURIComponent(datasetId)}/download.tar` +
-      `?fileIds=${Array.from(selectedFileIds).map(encodeURIComponent).join(",")}`;
+    link.href = href;
     link.download = "";
     link.click();
   }
