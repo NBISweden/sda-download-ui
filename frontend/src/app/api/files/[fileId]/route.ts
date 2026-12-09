@@ -170,25 +170,22 @@ export async function GET(
   const contentBody = contentResp.body;
 
   // Stitch header bytes (full download only) + content stream.
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      if (headerBody) controller.enqueue(headerBody);
-      if (contentBody) {
-        const reader = contentBody.getReader();
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) controller.enqueue(value);
-          }
-        } catch (e) {
-          controller.error(e);
-          return;
-        }
-      }
-      controller.close();
-    },
-  });
+  // pipeThrough() only reads from upstream when the response can take more
+  // data, so that the in memory buffer stays low for slow clients.
+  const stream = contentBody
+    ? contentBody.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          start(controller) {
+            if (headerBody) controller.enqueue(headerBody);
+          },
+        }),
+      )
+    : new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (headerBody) controller.enqueue(headerBody);
+          controller.close();
+        },
+      });
 
   const responseHeaders = new Headers();
   responseHeaders.set("content-type", "application/octet-stream");
