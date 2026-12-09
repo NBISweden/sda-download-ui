@@ -625,4 +625,82 @@ describe("GET /api/files/[fileId]", () => {
       `"content-etag-abc-new-checksum"`,
     );
   });
+
+  // Check that the proxy does not read from the upstream body faster than the client is reading from the response.
+  // This caps memory usage for slow clients.
+  describe("backpressure", () => {
+    const CHUNK_SIZE = 10;
+    const CHUNK_COUNT = CONTENT_LEN / CHUNK_SIZE; // 100 chunks
+
+    // An upstream /content body that produces one chunk each time it is
+    // asked for one, and records how many it produced and whether it was
+    // cancelled.
+    function trackedUpstream() {
+      const state = { pulled: 0, cancelled: false };
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            if (state.pulled >= CHUNK_COUNT) {
+              controller.close();
+              return;
+            }
+            const start = state.pulled * CHUNK_SIZE;
+            controller.enqueue(contentBody.slice(start, start + CHUNK_SIZE));
+            state.pulled++;
+          },
+          cancel() {
+            state.cancelled = true;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      installDispatchedFetch((url, init) => {
+        const method = (init?.method || "GET").toUpperCase();
+        if (url.endsWith("/content") && method === "GET") {
+          return new Response(body, {
+            status: 200,
+            headers: { "content-length": String(CONTENT_LEN), etag: ETAG },
+          });
+        }
+        return defaultHandler(url, init);
+      });
+      return state;
+    }
+
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+    test("does not read upstream ahead of a client that is not reading", async () => {
+      setSession(validSession);
+      const upstream = trackedUpstream();
+
+      const { request, params } = makeRequest("file-1");
+      const response = await GET(request, { params });
+      expect(response.status).toBe(200);
+
+      // Wait 20 ms without reading the response, to simulate a stalled client.
+      await settle();
+      // Only what fits in the stream's small internal queue.
+      expect(upstream.pulled).toBeLessThanOrEqual(2);
+
+      // Once the client reads, the full file still arrives intact.
+      const body = await readAll(response.body);
+      expect(body.byteLength).toBe(TOTAL_LEN);
+      expect(body.subarray(0, HEADER_LEN)).toEqual(headerBody);
+      expect(body.subarray(HEADER_LEN)).toEqual(contentBody);
+      expect(upstream.pulled).toBe(CHUNK_COUNT);
+    });
+
+    test("cancelling the response cancels the upstream body", async () => {
+      setSession(validSession);
+      const upstream = trackedUpstream();
+
+      const { request, params } = makeRequest("file-1");
+      const response = await GET(request, { params });
+      await response.body!.cancel();
+      await settle();
+
+      expect(upstream.cancelled).toBe(true);
+      expect(upstream.pulled).toBeLessThan(CHUNK_COUNT);
+    });
+  });
 });
