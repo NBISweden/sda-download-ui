@@ -32,7 +32,8 @@
       "level": 3,
       "heading": "Explore a dataset",
       "paragraphs": [
-        "From the list of datasets you can navigate to a specific dataset to see the files it contains. Currently, there is now way to show the inner folder structure of a dataset but you can see the path for each file. You can filter and search for certain files or file paths and see each file's checksum. If you want to download anything you first have to upload a public key."
+        "From the list of datasets you can navigate to a specific dataset to see the files it contains. Currently, there is now way to show the inner folder structure of a dataset but you can see the path for each file. You can filter and search for certain files or file paths and see each file's checksum. If you want to download anything you first have to upload a public key.",
+        "You can adjust the file table to show what matters to you. Use the \"Columns\" menu to hide columns you don't need, such as the file ID. To resize a column, drag the right edge of its header, or press Tab until that edge is focused and use the left and right arrow keys (hold Shift for larger steps). Widening the Path column shows more of each file path. Your choices are remembered in this browser, and \"Reset columns\" in the menu restores the defaults."
       ]
     },
     {
