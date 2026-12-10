@@ -985,4 +985,82 @@ describe("GET /api/datasets/[datasetId]/download.tar", () => {
     expect(resp.headers.get("content-length")).toBe(String(TOTAL));
     expect(resp.headers.get("content-range")).toBeNull();
   });
+
+  // Check that the proxy buffer is capped at the set chunk limit.
+  // This caps memory usage for slow clients.
+  test("does not read upstream far ahead of a slow client", async () => {
+    sessionState.current = validSession;
+    // A file id no other test uses, so streams left over from earlier tests
+    // cannot hit this test's upstream mock.
+    datasetState.files = [{ ...F1, fileId: "slow1" }];
+
+    const CHUNK_SIZE = 64;
+    const CHUNK_COUNT = 1000;
+    let pulled = 0;
+    let contentGets = 0;
+    // An upstream /content body that produces one chunk each time it is
+    // asked for one, counting how many it has produced.
+    const makeBody = () =>
+      new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            if (pulled >= CHUNK_COUNT) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(new Uint8Array(CHUNK_SIZE).fill(pulled % 256));
+            pulled++;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : (input as Request).url;
+      const method = (init?.method || "GET").toUpperCase();
+      if (url.endsWith("/files/slow1/header") && method === "GET")
+        return Promise.resolve(new Response(F1_HEADER, { status: 200 }));
+      if (url.endsWith("/files/slow1/content") && method === "HEAD")
+        return Promise.resolve(
+          new Response(null, {
+            status: 200,
+            headers: { "content-length": String(CHUNK_SIZE * CHUNK_COUNT) },
+          }),
+        );
+      if (url.endsWith("/files/slow1/content") && method === "GET") {
+        contentGets++;
+        return Promise.resolve(new Response(makeBody(), { status: 200 }));
+      }
+      return Promise.resolve(defaultUpstream(url, method));
+    });
+
+    const { req, params } = makeReq({ fileIds: "slow1" });
+    const resp = await GET(req, { params });
+    expect(resp.status).toBe(200);
+
+    // The client reads one chunk, then stalls.
+    const reader = resp.body!.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    let received = first.value!.byteLength;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // Bounded by the 16-chunk limit plus small internal queues. Before the
+    // fix the route read all 1000 chunks here.
+    expect(pulled).toBeLessThanOrEqual(64);
+
+    // Once the client reads again, the whole archive still arrives.
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      received += value!.byteLength;
+    }
+    expect(contentGets).toBe(1);
+    expect(pulled).toBe(CHUNK_COUNT);
+    expect(received).toBe(Number(resp.headers.get("content-length")));
+  });
 });

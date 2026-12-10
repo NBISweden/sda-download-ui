@@ -346,8 +346,10 @@ async function handle(
   // down receiving the TAR, the socket fills up, Node stops asking the
   // generator for more, and the generator stops fetching from upstream.
   // We get end-to-end backpressure without any manual buffering logic.
+  // Readable.from runs in object mode, so highWaterMark counts chunks.
   const nodeReadable = Readable.from(emitTar(), {
-    highWaterMark: 256 * 1024,
+    objectMode: true,
+    highWaterMark: 16,
   });
 
   // Surface any upstream failure mid-stream by tearing the response down.
