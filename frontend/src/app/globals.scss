@@ -148,6 +148,10 @@ main {
   cursor: help;
 }
 
+.clipboard-value-wrap {
+  overflow-wrap: anywhere;
+}
+
 .help-page-wrapper {
   max-width: 65ch;
   line-height: 1.6;

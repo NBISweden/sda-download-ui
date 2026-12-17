@@ -7,7 +7,7 @@ type RowData = Record<string, CellValue>;
 type TableProps<T extends RowData> = {
   data: T[];
   columns?: (keyof T)[];
-  headers?: Partial<Record<keyof T, string>>;
+  headers?: Partial<Record<keyof T, ReactNode>>;
   getRowId?: (row: T) => string;
   selectedIds?: Set<string>;
   onToggleRow?: (id: string) => void;
@@ -26,8 +26,8 @@ export function Table<T extends RowData>({
 
   const isSelectable = Boolean(onToggleRow);
 
-  const formatHeader = (key: keyof T): string => {
-    if (headers?.[key]) return headers[key]!;
+  const formatHeader = (key: keyof T): ReactNode => {
+    if (headers?.[key]) return headers[key];
 
     return String(key).toUpperCase();
   };

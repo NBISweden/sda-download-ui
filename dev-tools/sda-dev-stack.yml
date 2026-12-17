@@ -251,6 +251,24 @@ services:
       - ./seed-bp-mock-dataset.sh:/seed-bp-mock-dataset.sh:ro
       - shared:/shared
 
+  seed-long-paths:
+    extends:
+      service: seed
+    profiles: ["seed-long-paths"]
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    command:
+      - /bin/sh
+      - -c
+      - |
+        apt-get -o DPkg::Lock::Timeout=60 update > /dev/null
+        apt-get -o DPkg::Lock::Timeout=60 install -y postgresql-client > /dev/null
+        sh /seed-long-paths.sh
+    volumes:
+      - ./seed-long-paths.sh:/seed-long-paths.sh:ro
+      - shared:/shared
+
   # Mock OIDC server with /tokens endpoint for easy token retrieval
   mockauth:
     command:
