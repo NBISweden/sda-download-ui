@@ -10,7 +10,7 @@ import DatasetDetails from "../../../components/DatasetDetails";
 import DatasetFiles from "@/app/components/DatasetFiles";
 import Alert from "@/app/components/Alert";
 import Link from "next/link";
-import { LoginRequiredAlert } from "@/app/components/LoginRequiredAlert";
+import { LoginRequiredMessage } from "@/app/components/LoginRequiredMessage";
 
 interface DatasetDetailsViewProps {
   params: Promise<{
@@ -67,7 +67,7 @@ export default async function DatasetDetailsView({
         <h2 className="my-3">Full dataset overview</h2>
         <div className="row mt-5">
           {noTokenMessage ? (
-            <LoginRequiredAlert />
+            <LoginRequiredMessage />
           ) : errorMessage ? (
             <Alert
               type="warning"

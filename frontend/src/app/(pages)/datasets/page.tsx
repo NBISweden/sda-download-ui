@@ -7,7 +7,7 @@ import {
 import { getSession } from "@/app/lib/serverToken";
 import DatasetsList from "../../components/DatasetsList";
 import Alert from "@/app/components/Alert";
-import { LoginRequiredAlert } from "@/app/components/LoginRequiredAlert";
+import { LoginRequiredMessage } from "@/app/components/LoginRequiredMessage";
 
 export default async function DataSetsViewPage() {
   const sessionData = await getSession();
@@ -44,7 +44,7 @@ export default async function DataSetsViewPage() {
         <h2 className="my-3">Datasets</h2>
         <div className="row">
           {noTokenMessage ? (
-            <LoginRequiredAlert />
+            <LoginRequiredMessage />
           ) : errorMessage ? (
             <div className="col-12 col-lg-6">
               <Alert
